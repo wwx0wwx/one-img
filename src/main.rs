@@ -2,6 +2,7 @@
 //!
 //! 启动序（main.rs）：配置 → DB init+建表 → bootstrap（默认管理员/Key/设置）→ 调度器 → bind。
 
+mod announce;
 mod auth;
 mod body;
 mod bootstrap;

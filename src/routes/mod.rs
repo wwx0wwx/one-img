@@ -4,11 +4,15 @@ pub mod admin;
 pub mod apikeys;
 pub mod auth;
 pub mod blacklist;
+pub mod config_api;
 pub mod i;
 pub mod images;
 pub mod media;
+pub mod policy_api;
+pub mod settings;
 pub mod upload;
 pub mod users;
+pub mod version;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
@@ -74,6 +78,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/upload/public", post(upload::upload_public))
         .route("/api/media/config", get(media::get_config).put(media::put_config))
         .route("/api/media/play", post(media::play))
+        .route("/api/settings", get(settings::get_settings).put(settings::put_settings))
+        .route("/api/settings/public", get(settings::get_public))
+        .route("/api/settings/stats", get(settings::get_stats))
+        .route("/api/settings/preview", post(settings::preview))
+        .route("/api/upload-policy", get(policy_api::get_policy).put(policy_api::put_policy))
+        .route("/api/config/public", get(config_api::get_public).put(config_api::put_public))
+        .route("/api/config/private", get(config_api::get_private).put(config_api::put_private))
+        .route("/api/version/check", get(version::check))
         .route("/api/media/links", post(media::links))
         .route("/api/media/{uuid}", get(media::get_media))
         .route("/api/images", get(images::list))
