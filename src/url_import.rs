@@ -236,7 +236,7 @@ pub async fn import_media_from_url(
             params.ip.clone(),
         );
         tokio::spawn(async move {
-            crate::notify::send_upload_notification(&st, &id, &fn_, &fmt, size, &full, &name, &mtype, &ip);
+            crate::notify::send_upload_notification(st, &id, &fn_, &fmt, size, &full, &name, &mtype, &ip);
         });
     }
 

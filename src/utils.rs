@@ -79,6 +79,14 @@ macro_rules! log_error {
     };
 }
 
+/// console.warn 对等（stderr）。
+#[macro_export]
+macro_rules! log_warn {
+    ($($arg:tt)*) => {
+        $crate::utils::log_stderr(&format!($($arg)*))
+    };
+}
+
 /// JS `Math.random()` 等价（调用方自行处理比较逻辑）。
 pub fn rand_f64() -> f64 {
     use rand::Rng;

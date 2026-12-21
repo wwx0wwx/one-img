@@ -254,7 +254,7 @@ async fn process_task(state: &Arc<AppState>, task: &ModerationTask) -> TaskResul
             result.get("provider").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         );
         tokio::spawn(async move {
-            crate::notify::send_nsfw_notification(&st, &tid, &tfn, &turl, is_nsfw, score, &provider);
+            crate::notify::send_nsfw_notification(st, &tid, &tfn, &turl, is_nsfw, score, &provider);
         });
 
         crate::log_info!("[ModerationQueue] 任务完成: {} (isNsfw: {}, score: {})", task.id, is_nsfw, result.get("score").map(|v| v.to_string()).unwrap_or_default());

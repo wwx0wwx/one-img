@@ -20,6 +20,7 @@ mod netguard;
 mod notify;
 mod policy;
 mod routes;
+mod secretbox;
 mod sniff;
 mod state;
 mod url_import;

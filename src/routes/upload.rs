@@ -234,7 +234,7 @@ async fn upload_private_inner(state: &Arc<AppState>, headers: &HeaderMap, req: &
                 client_ip.clone(),
             );
             tokio::spawn(async move {
-                crate::notify::send_upload_notification(&st, &id, &fn_, &fmt, size, &url, &name, &mtype, &ip);
+                crate::notify::send_upload_notification(st, &id, &fn_, &fmt, size, &url, &name, &mtype, &ip);
             });
         }
 
@@ -349,7 +349,7 @@ async fn upload_public_inner(state: &Arc<AppState>, headers: &HeaderMap, req: &c
                 client_ip.clone(),
             );
             tokio::spawn(async move {
-                crate::notify::send_upload_notification(&st, &id, &fn_, &fmt, size, &url, "匿名用户", &mtype, &ip);
+                crate::notify::send_upload_notification(st, &id, &fn_, &fmt, size, &url, "匿名用户", &mtype, &ip);
             });
         }
 

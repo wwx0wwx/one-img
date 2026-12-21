@@ -122,7 +122,7 @@ async fn login_inner(state: &Arc<AppState>, headers: &HeaderMap, req: &crate::ro
             .to_string();
         tokio::spawn(async move {
             let st = st;
-            crate::notify::send_login_notification(&st, &uname, &ip, &ua);
+            crate::notify::send_login_notification(st, &uname, &ip, &ua);
         });
     }
 

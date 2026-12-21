@@ -8,6 +8,7 @@ pub mod config_api;
 pub mod i;
 pub mod images;
 pub mod media;
+pub mod notification;
 pub mod policy_api;
 pub mod recovery;
 pub mod settings;
@@ -94,6 +95,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/version/check", get(version::check))
         .route("/api/media/links", post(media::links))
         .route("/api/media/{uuid}", get(media::get_media))
+        .route("/api/notification", get(notification::get_notification).put(notification::put_notification))
+        .route("/api/notification/test", post(notification::test_notification))
         .route("/api/images", get(images::list))
         .route("/api/images/batch", axum::routing::delete(images::batch_delete))
         .route("/api/images/nsfw", get(images::nsfw_list))
