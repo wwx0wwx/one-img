@@ -218,11 +218,37 @@ pub fn process_image_with_config(buffer: &[u8], file_ext: &str, config: &serde_j
         } else {
             final_format.as_str()
         };
-        let img = decode_image(buffer)?;
-        processed = encode_to_format(&img, target, quality)?;
+        processed = match decode_image(buffer) {
+            Ok(img) => encode_to_format(&img, target, quality)?,
+            // image crate 解码不了的变体（部分 TIFF/AVIF）经 ImageMagick 重编码
+            //（sharp 经 libvips/libheif 可直接处理，此处以 convert 等价回退）
+            Err(_) => magick_reencode(buffer, &final_format, target, quality)?,
+        };
     }
 
     Ok((processed, out_format, is_webp))
+}
+
+/// 压缩路径的 ImageMagick 回退：image crate 解码失败的输入（TIFF 变体/AVIF）
+/// 以目标格式 + 质量参数重编码（与 sharp 的 decode+re-encode 行为对等）。
+fn magick_reencode(buffer: &[u8], source_ext: &str, target: &str, quality: u8) -> Result<Vec<u8>, ApiError> {
+    use std::io::Write as _;
+    let input = std::env::temp_dir().join(format!("oneimg-rs-{}.{}", crate::utils::uuid_v4(), source_ext));
+    let mut f = std::fs::File::create(&input).map_err(|e| ApiError::internal(format!("图片处理失败: {}", e)))?;
+    f.write_all(buffer).map_err(|e| ApiError::internal(format!("图片处理失败: {}", e)))?;
+    drop(f);
+    let output = std::process::Command::new("convert")
+        .arg(&input)
+        .arg("-quality")
+        .arg(quality.to_string())
+        .arg(format!("{}:-", target))
+        .output();
+    let _ = std::fs::remove_file(&input);
+    let output = output.map_err(|e| ApiError::internal(format!("图片处理失败: {}", e)))?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err(ApiError::internal("图片处理失败"));
+    }
+    Ok(output.stdout)
 }
 
 /// TIFF 预览：宽 2048 PNG（withoutEnlargement）。
