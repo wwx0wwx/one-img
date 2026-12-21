@@ -23,6 +23,7 @@ mod routes;
 mod scheduler;
 mod secretbox;
 mod sniff;
+mod spa;
 mod state;
 mod url_import;
 mod utils;

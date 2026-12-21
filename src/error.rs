@@ -15,20 +15,28 @@
 //! referrer-policy no-referrer、content-security-policy script-src 'none'; frame-ancestors 'none';、
 //! cache-control no-cache。缩进与 JSON.stringify(body, null, 2) 一致。
 
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 
 /// 业务错误（对应 createError({statusCode, message})）。
+/// statusMessage 缺省渲染为 "Server Error"（Nitro defaultHandler）；
+/// h3 内部错误（如 readBody 400）显式携带 statusMessage。
 #[derive(Debug, Clone)]
 pub struct ApiError {
     pub status: u16,
     pub message: String,
+    pub status_message: Option<String>,
 }
 
 impl ApiError {
     pub fn new(status: u16, message: impl Into<String>) -> Self {
-        ApiError { status, message: message.into() }
+        ApiError { status, message: message.into(), status_message: None }
+    }
+
+    /// h3 内部错误形态（如 readBody 的 400 "Bad Request"）。
+    pub fn with_status_message(status: u16, status_message: &str, message: impl Into<String>) -> Self {
+        ApiError { status, message: message.into(), status_message: Some(status_message.to_string()) }
     }
 
     pub fn bad_request(message: impl Into<String>) -> Self {
@@ -75,28 +83,25 @@ impl From<rusqlite::Error> for ApiError {
     }
 }
 
-/// Nitro 生产错误渲染（带请求 URL 回显与固定错误头）。
+/// Nitro 生产错误渲染（defaultHandler：statusMessage 缺省 "Server Error"）。
 pub fn render_error(err: &ApiError, url: &str) -> Response {
     let body = json!({
         "error": true,
         "url": url,
         "statusCode": err.status,
-        "statusMessage": "Server Error",
+        "statusMessage": err.status_message.as_deref().unwrap_or("Server Error"),
         "message": err.message,
     });
-    let mut builder = Response::builder()
+    Response::builder()
         .status(StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
         .header(header::CONTENT_TYPE, "application/json")
+        // routeRules '/**': { headers: { 'x-powered-by': '' } } —— 错误路径上保留空值头
+        .header("x-powered-by", "")
         .header("x-content-type-options", "nosniff")
         .header("x-frame-options", "DENY")
         .header("referrer-policy", "no-referrer")
         .header("content-security-policy", "script-src 'none'; frame-ancestors 'none';")
-        .header(header::CACHE_CONTROL, "no-cache");
-    if let Some(hv) = HeaderValue::from_str(url).ok() {
-        // url 含非 ASCII 时跳过（h3 会原样写入；此处防御性处理）
-        builder = builder.header("x-oneimg-error-url", hv);
-    }
-    builder
+        .header(header::CACHE_CONTROL, "no-cache")
         .body(axum::body::Body::from(serde_json::to_string_pretty(&body).unwrap_or_default()))
         .unwrap()
 }

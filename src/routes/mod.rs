@@ -106,21 +106,27 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/images/preview/{*path}", get(images::preview).head(images::preview))
         .route("/i/{*path}", get(i::serve_media).head(i::serve_media))
         .fallback(fallback)
+        .layer(axum::middleware::from_fn(method_fallthrough_to_shell))
         .with_state(state)
 }
 
-/// 未知路由：/api/* → Nitro 404 JSON；其他 → SPA（M9 接入，当前 404 HTML）。
-async fn fallback(uri: Uri) -> Response {
-    let path = uri.path();
-    if path.starts_with("/api/") {
-        let err = ApiError::new(404, "Not Found");
-        return render_error(&err, &format!("http://localhost{}", uri));
+/// 一切未匹配路径 → SPA 托管（实测 Nitro prod：/api/未知、错误方法、/view/x 均 200 渲染壳；
+/// 仅 /_nuxt/** 资产未命中 404 JSON）。
+async fn fallback(method: axum::http::Method, uri: Uri, headers: HeaderMap) -> Response {
+    crate::spa::handle(&method, &uri, &headers).await
+}
+
+/// h3 路由器不强制方法匹配：已注册路径的未注册方法会落到 catch-all 渲染壳。
+/// axum 默认对方法不匹配回 405 —— 此处改写为 SPA 壳以对齐。
+async fn method_fallthrough_to_shell(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+    let headers = req.headers().clone();
+    let resp = next.run(req).await;
+    if resp.status() == StatusCode::METHOD_NOT_ALLOWED {
+        return crate::spa::handle(&method, &uri, &headers).await;
     }
-    Response::builder()
-        .status(StatusCode::NOT_FOUND)
-        .header("content-type", "text/plain")
-        .body(Body::from("404"))
-        .unwrap()
+    resp
 }
 
 /// JSON body 读取（h3 readBody 语义）。

@@ -4,7 +4,7 @@ use axum::body::Body;
 use axum::http::header::CONTENT_LENGTH;
 use axum::http::HeaderMap;
 use futures::StreamExt;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::error::ApiError;
 
@@ -18,8 +18,29 @@ pub async fn read_body(body: Body, headers: &HeaderMap, content_type: &str) -> R
     if content_type == "application/json" {
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(v) => Ok(v),
-            Err(_) => Err(ApiError::bad_request("Invalid JSON body")),
+            Err(_) => Err(ApiError::with_status_message(400, "Bad Request", "Invalid JSON body")),
         }
+    } else if content_type.starts_with("application/x-www-form-urlencoded") {
+        // _parseURLEncodedBody：URLSearchParams → 对象；重复键 → 数组
+        let mut map = serde_json::Map::new();
+        for (k, v) in form_urlencoded::parse(&bytes) {
+            let key = k.into_owned();
+            let val = json!(v.into_owned());
+            match map.remove(&key) {
+                None => {
+                    map.insert(key, val);
+                }
+                Some(existing) if existing.is_array() => {
+                    let mut arr = existing.as_array().cloned().unwrap();
+                    arr.push(val);
+                    map.insert(key, Value::Array(arr));
+                }
+                Some(existing) => {
+                    map.insert(key, json!([existing, val]));
+                }
+            }
+        }
+        Ok(Value::Object(map))
     } else {
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(v) => Ok(v),
