@@ -9,6 +9,7 @@ pub mod i;
 pub mod images;
 pub mod media;
 pub mod policy_api;
+pub mod recovery;
 pub mod settings;
 pub mod upload;
 pub mod users;
@@ -84,6 +85,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/settings/public", get(settings::get_public))
         .route("/api/settings/stats", get(settings::get_stats))
         .route("/api/settings/preview", post(settings::preview))
+        .route("/api/settings/cleanup", get(recovery::cleanup))
+        .route("/api/settings/hard-delete", post(recovery::hard_delete))
+        .route("/api/settings/recover", post(recovery::recover))
         .route("/api/upload-policy", get(policy_api::get_policy).put(policy_api::put_policy))
         .route("/api/config/public", get(config_api::get_public).put(config_api::put_public))
         .route("/api/config/private", get(config_api::get_private).put(config_api::put_private))
