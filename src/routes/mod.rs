@@ -1,0 +1,107 @@
+//! axum 路由表与通用装配。
+
+pub mod admin;
+pub mod auth;
+
+use axum::body::Body;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::response::Response;
+use axum::routing::{get, post, put};
+use axum::Router;
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use crate::error::{into_json_response, render_error, ApiError};
+use crate::state::AppState;
+
+/// 请求上下文（IP、请求 URL 等）。
+#[derive(Clone)]
+pub struct Req {
+    pub ip: String,
+    pub url: String,
+}
+
+/// 从 extractor 组装请求上下文。
+pub fn ctx(state: &AppState, headers: &HeaderMap, uri: &Uri, addr: Option<SocketAddr>) -> Req {
+    Req {
+        ip: crate::auth::client_ip(state, headers, addr),
+        url: crate::error::request_url(headers, uri),
+    }
+}
+
+/// 统一响应：Ok(Value) → 200 JSON；Err → Nitro 生产错误体。
+pub fn respond(result: Result<Value, ApiError>, url: &str) -> Response {
+    match result {
+        Ok(v) => into_json_response(v),
+        Err(e) => render_error(&e, url),
+    }
+}
+
+pub type Api = Result<Value, ApiError>;
+
+/// 业务 handler 通用包装（登录失败等 500 兜底由各 handler 自行 catch 完成）。
+pub async fn api_handler<F, Fut>(f: F) -> Response
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Response>,
+{
+    f().await
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/api/auth/login", post(auth::login))
+        .route("/api/auth/logout", post(auth::logout))
+        .route("/api/auth/verify", get(auth::verify))
+        .route("/api/admin/password", put(admin::put_password))
+        .route("/api/admin/username", put(admin::put_username))
+        .fallback(fallback)
+        .with_state(state)
+}
+
+/// 未知路由：/api/* → Nitro 404 JSON；其他 → SPA（M9 接入，当前 404 HTML）。
+async fn fallback(uri: Uri) -> Response {
+    let path = uri.path();
+    if path.starts_with("/api/") {
+        let err = ApiError::new(404, "Not Found");
+        return render_error(&err, &format!("http://localhost{}", uri));
+    }
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header("content-type", "text/plain")
+        .body(Body::from("404"))
+        .unwrap()
+}
+
+/// JSON body 读取（h3 readBody 语义）。
+pub async fn json_body(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Value, ApiError> {
+    let content_type = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    crate::body::read_body(body, &headers, &content_type).await
+}
+
+/// 公共：body 必须是 JSON 对象（多数 PUT/POST 端点的前置检查）。
+pub fn require_object(body: &Value) -> Result<(), ApiError> {
+    if body.is_null() || !body.is_object() || body.is_array() {
+        return Err(ApiError::bad_request("请求体格式错误"));
+    }
+    Ok(())
+}
+
+pub fn json_ok() -> Value {
+    json!({ "success": true })
+}
+
+/// ConnectInfo helper。
+pub fn addr_of(info: &Option<ConnectInfo<SocketAddr>>) -> Option<SocketAddr> {
+    info.as_ref().map(|c| c.0)
+}
