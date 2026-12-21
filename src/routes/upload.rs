@@ -373,3 +373,361 @@ async fn upload_public_inner(state: &Arc<AppState>, headers: &HeaderMap, req: &c
         }
     }
 }
+
+// ============ /api/upload/url（单条/数组 JSON）与 /api/upload/urls（SSE）============
+
+use crate::url_import::{import_media_from_url, ImportParams, MAX_URL_IMPORT_BATCH};
+
+async fn resolve_import_owner(state: &Arc<AppState>, headers: &HeaderMap) -> Result<(Option<String>, String, String, Option<String>, String), ApiError> {
+    // 返回 (ownerId, ownerName, ownerRole, apiKeyId, uploadedByType)
+    if let Some(api_key) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        if !api_key.is_empty() {
+            let hash = crate::routes::apikeys::hash_api_key(api_key);
+            let key_doc = state
+                .db
+                .find_apikey_by_hash_enabled(&hash)
+                .ok_or_else(|| ApiError::unauthorized("API Key 无效或已禁用"))?;
+            if key_doc.owner_user_id.is_none() {
+                return Err(ApiError::bad_request("该 API Key 尚未绑定用户，无法导入私有媒体"));
+            }
+            let owner = state
+                .db
+                .find_user_by_id_active(key_doc.owner_user_id.as_deref().unwrap())
+                .ok_or_else(|| ApiError::forbidden("API Key 绑定的用户不存在或已被禁用"))?;
+            let role = if owner.role == "admin" { "admin".to_string() } else { "user".to_string() };
+            return Ok((Some(owner.id), owner.username, role, Some(key_doc.id), "url-api-key".to_string()));
+        }
+    }
+    let user = crate::auth::require_auth_user(state, headers, "/api/upload/url")?;
+    let role = if user.is_admin() { "admin".to_string() } else { "user".to_string() };
+    Ok((Some(user.id), user.username, role, None, "url".to_string()))
+}
+
+pub async fn upload_url(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/upload/url"), Some(addr));
+    if !state.acquire_upload_slot("url_import") {
+        let err = ApiError::rate_limited("正在处理其他媒体，请稍后重试");
+        return crate::error::render_error(&err, &req.url);
+    }
+    let result = upload_url_inner(&state, &headers, &req, body).await;
+    state.release_upload_slot("url_import");
+    respond(result, &req.url)
+}
+
+async fn upload_url_inner(state: &Arc<AppState>, headers: &HeaderMap, req: &crate::routes::Req, body: Body) -> Api {
+    let (owner_id, owner_name, owner_role, api_key_id, uploaded_by_type) = resolve_import_owner(state, headers).await?;
+
+    let client_ip = req.ip.clone();
+    if state.db.is_blacklisted(&crate::routes::blacklist::normalize_blacklist_ip(&client_ip)) {
+        return Err(ApiError::forbidden("您的 IP 已被禁止上传"));
+    }
+    let policy = policy::get_upload_policy(&state.db);
+    let rl = state.check_rate_limit("urlimport", &client_ip, policy::policy_limit_number(&policy, "urlImportPerMin"));
+    if !rl.allowed {
+        return Err(ApiError::rate_limited(format!(
+            "导入请求过于频繁，请 {} 秒后重试",
+            rl.retry_after.unwrap_or(60)
+        )));
+    }
+
+    let body_json = crate::body::read_upload_json(body, headers, 128 * 1024, 15_000, 30_000).await?;
+    let return_base64 = body_json.get("returnBase64").map(|v| v == &json!(true)).unwrap_or(false);
+    let url_field = body_json.get("url").cloned().unwrap_or(json!(null));
+    if url_field.is_null() {
+        return Err(ApiError::bad_request("请提供媒体 URL"));
+    }
+    let is_array = url_field.is_array();
+    let raw_urls: Vec<Value> = if is_array {
+        url_field.as_array().cloned().unwrap_or_default()
+    } else {
+        vec![url_field.clone()]
+    };
+    if raw_urls.iter().any(|u| !u.is_string()) {
+        return Err(ApiError::bad_request("URL 必须是字符串"));
+    }
+    if raw_urls.len() > MAX_URL_IMPORT_BATCH {
+        return Err(ApiError::bad_request(format!("单次最多导入 {} 个 URL", MAX_URL_IMPORT_BATCH)));
+    }
+    let mut urls: Vec<String> = raw_urls
+        .iter()
+        .filter_map(|u| u.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let urls = crate::routes::dedup_preserve_order(urls);
+    if urls.is_empty() {
+        return Err(ApiError::bad_request("请提供至少一个媒体 URL"));
+    }
+
+    let upload_config = policy::processing_to_flat(&policy["processing"]);
+    let moderation_enabled = policy["contentSafety"]["enabled"].as_bool().unwrap_or(false);
+    let visibility = if body_json.get("visibility").and_then(|v| v.as_str()) == Some("public") {
+        "public".to_string()
+    } else {
+        "private".to_string()
+    };
+    let site_url = media_service::resolve_site_url(state, headers);
+
+    let mut results: Vec<Value> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
+    for (i, current_url) in urls.iter().enumerate() {
+        if i > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        match import_media_from_url(
+            state,
+            ImportParams {
+                url: current_url,
+                owner_id: owner_id.clone(),
+                owner_name: owner_name.clone(),
+                owner_role: owner_role.clone(),
+                uploaded_by_type: &uploaded_by_type,
+                visibility: visibility.clone(),
+                upload_config: upload_config.clone(),
+                enable_moderation: moderation_enabled,
+                return_base64,
+                api_key_id: api_key_id.clone(),
+                ip: client_ip.clone(),
+                site_url: site_url.clone(),
+            },
+        )
+        .await
+        {
+            Ok(data) => results.push(json!({ "success": true, "data": data })),
+            Err(e) => errors.push(json!({
+                "success": false,
+                "error": if e.status < 500 { e.message.clone() } else { "导入失败，请稍后重试".to_string() },
+            })),
+        }
+    }
+
+    if is_array {
+        return Ok(json!({
+            "success": true,
+            "message": format!("处理完成：{} 个成功，{} 个失败", results.len(), errors.len()),
+            "data": {
+                "results": results,
+                "errors": errors,
+                "total": urls.len(),
+                "successCount": results.len(),
+                "errorCount": errors.len(),
+            }
+        }));
+    }
+    if !results.is_empty() {
+        return Ok(json!({ "success": true, "message": "导入成功", "data": results[0]["data"] }));
+    }
+    Err(ApiError::bad_request(
+        errors
+            .first()
+            .and_then(|e| e.get("error"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("导入失败")
+            .to_string(),
+    ))
+}
+
+/// POST /api/upload/urls：SSE 批量导入（start/progress/complete/error）。
+pub async fn upload_urls(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/upload/urls"), Some(addr));
+    if !state.acquire_upload_slot("url_import") {
+        let err = ApiError::rate_limited("正在处理其他媒体，请稍后重试");
+        return crate::error::render_error(&err, &req.url);
+    }
+
+    let prepared = upload_urls_prepare(&state, &headers, &req, body).await;
+    let (owner, urls, upload_config, moderation_enabled, visibility, site_url) = match prepared {
+        Ok(v) => v,
+        Err(e) => {
+            state.release_upload_slot("url_import");
+            return respond(Err(e), &req.url);
+        }
+    };
+
+    // SSE 流（客户端断开 → send 失败 → 中止导入）
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(32);
+    let st = state.clone();
+    let client_ip = req.ip.clone();
+    // 槽位由任务内 guard 在任务结束（含断开）时释放
+    struct SlotGuard {
+        state: Arc<AppState>,
+        bucket: String,
+    }
+    impl Drop for SlotGuard {
+        fn drop(&mut self) {
+            self.state.release_upload_slot(&self.bucket);
+        }
+    }
+    tokio::spawn(async move {
+        let guard = SlotGuard { state: st.clone(), bucket: "url_import".to_string() };
+        async fn send_event(
+            tx: &tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
+            event_type: &str,
+            data: &Value,
+        ) -> bool {
+            let payload = format!("event: {}\ndata: {}\n\n", event_type, serde_json::to_string(data).unwrap_or_default());
+            tx.send(Ok(payload.into_bytes())).await.is_ok()
+        }
+
+        let total = urls.len();
+        if !send_event(&tx, "start", &json!({ "total": total, "message": "开始导入媒体" })).await {
+            drop(guard);
+            return;
+        }
+
+        let mut results: Vec<Value> = Vec::new();
+        let mut success_count = 0usize;
+        let mut fail_count = 0usize;
+
+        for (i, url) in urls.iter().enumerate() {
+            let index = i + 1;
+            if !send_event(&tx, "progress", &json!({
+                "index": index, "total": total, "url": url, "status": "downloading",
+                "message": format!("正在导入第 {}/{} 个媒体项", index, total),
+            })).await {
+                drop(guard);
+                return;
+            }
+
+            match import_media_from_url(
+                &st,
+                ImportParams {
+                    url,
+                    owner_id: Some(owner.id.clone()),
+                    owner_name: owner.username.clone(),
+                    owner_role: if owner.is_admin() { "admin".to_string() } else { "user".to_string() },
+                    uploaded_by_type: "url",
+                    visibility: visibility.clone(),
+                    upload_config: upload_config.clone(),
+                    enable_moderation: moderation_enabled,
+                    return_base64: false,
+                    api_key_id: None,
+                    ip: client_ip.clone(),
+                    site_url: site_url.clone(),
+                },
+            )
+            .await
+            {
+                Ok(data) => {
+                    success_count += 1;
+                    results.push(json!({ "url": url, "success": true, "data": data }));
+                    if !send_event(&tx, "progress", &json!({
+                        "index": index, "total": total, "url": url, "status": "success",
+                        "message": format!("第 {}/{} 个媒体项导入成功", index, total),
+                        "data": data,
+                    })).await {
+                        drop(guard);
+                        return;
+                    }
+                }
+                Err(e) => {
+                    fail_count += 1;
+                    let error_message = if e.status < 500 { e.message.clone() } else { "导入失败，请稍后重试".to_string() };
+                    results.push(json!({ "url": url, "success": false, "error": error_message }));
+                    if !send_event(&tx, "progress", &json!({
+                        "index": index, "total": total, "url": url, "status": "error",
+                        "message": format!("第 {}/{} 个媒体项导入失败: {}", index, total, error_message),
+                        "error": error_message,
+                    })).await {
+                        drop(guard);
+                        return;
+                    }
+                }
+            }
+            if i < urls.len() - 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+
+        let _ = send_event(&tx, "complete", &json!({
+            "total": total, "successCount": success_count, "failCount": fail_count,
+            "message": format!("导入完成：成功 {} 个，失败 {} 个", success_count, fail_count),
+            "results": results,
+        })).await;
+        drop(guard); // 释放槽位
+    });
+
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    axum::http::Response::builder()
+        .status(200)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .header("connection", "keep-alive")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+type UrlsPrepared = (
+    crate::auth::AuthUser,
+    Vec<String>,
+    Value,
+    bool,
+    String,
+    String,
+);
+
+async fn upload_urls_prepare(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    req: &crate::routes::Req,
+    body: Body,
+) -> Result<UrlsPrepared, ApiError> {
+    let user = crate::auth::require_auth_user(state, headers, "/api/upload/urls")?;
+
+    let client_ip = req.ip.clone();
+    if state.db.is_blacklisted(&crate::routes::blacklist::normalize_blacklist_ip(&client_ip)) {
+        return Err(ApiError::forbidden("您的 IP 已被禁止上传"));
+    }
+    let policy = policy::get_upload_policy(&state.db);
+    let rl = state.check_rate_limit("urlimport", &client_ip, policy::policy_limit_number(&policy, "urlImportPerMin"));
+    if !rl.allowed {
+        return Err(ApiError::rate_limited(format!(
+            "导入请求过于频繁，请 {} 秒后重试",
+            rl.retry_after.unwrap_or(60)
+        )));
+    }
+
+    let body_json = crate::body::read_upload_json(body, headers, 128 * 1024, 15_000, 30_000).await?;
+    let urls_field = body_json.get("urls").cloned().unwrap_or(json!(null));
+    if urls_field.is_null() || !urls_field.is_array() || urls_field.as_array().map(|a| a.is_empty()).unwrap_or(true) {
+        return Err(ApiError::bad_request("请提供媒体 URL 列表"));
+    }
+    if urls_field.as_array().unwrap().iter().any(|u| !u.is_string()) {
+        return Err(ApiError::bad_request("URL 必须是字符串"));
+    }
+    // importUrls：trim + 去重 + 过滤空行
+    let mut urls: Vec<String> = urls_field
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|u| u.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let urls = crate::routes::dedup_preserve_order(urls);
+    if urls.is_empty() {
+        return Err(ApiError::bad_request("请提供有效的媒体 URL"));
+    }
+    if urls.len() > MAX_URL_IMPORT_BATCH {
+        return Err(ApiError::bad_request(format!("单次最多导入 {} 个 URL", MAX_URL_IMPORT_BATCH)));
+    }
+
+    let upload_config = policy::processing_to_flat(&policy["processing"]);
+    let moderation_enabled = policy["contentSafety"]["enabled"].as_bool().unwrap_or(false);
+    let visibility = if body_json.get("visibility").and_then(|v| v.as_str()) == Some("public") {
+        "public".to_string()
+    } else {
+        "private".to_string()
+    };
+    let site_url = media_service::resolve_site_url(state, headers);
+    Ok((user, urls, upload_config, moderation_enabled, visibility, site_url))
+}

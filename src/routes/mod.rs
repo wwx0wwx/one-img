@@ -76,6 +76,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/blacklist/{id}", axum::routing::delete(blacklist::delete))
         .route("/api/upload/private", post(upload::upload_private))
         .route("/api/upload/public", post(upload::upload_public))
+        .route("/api/upload/url", post(upload::upload_url))
+        .route("/api/upload/urls", post(upload::upload_urls))
         .route("/api/media/config", get(media::get_config).put(media::put_config))
         .route("/api/media/play", post(media::play))
         .route("/api/settings", get(settings::get_settings).put(settings::put_settings))
@@ -143,4 +145,10 @@ pub fn json_ok() -> Value {
 /// ConnectInfo helper。
 pub fn addr_of(info: &Option<ConnectInfo<SocketAddr>>) -> Option<SocketAddr> {
     info.as_ref().map(|c| c.0)
+}
+
+/// JS `[...new Set(arr)]`：保序全量去重。
+pub fn dedup_preserve_order(items: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    items.into_iter().filter(|s| seen.insert(s.clone())).collect()
 }

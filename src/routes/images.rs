@@ -126,7 +126,7 @@ async fn batch_delete_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Bo
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(|i| i.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
-    ids.dedup();
+    let ids = crate::routes::dedup_preserve_order(ids);
     if ids.len() > 200 {
         return Err(ApiError::bad_request("单次最多删除 200 项"));
     }
