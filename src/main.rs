@@ -20,6 +20,7 @@ mod netguard;
 mod notify;
 mod policy;
 mod routes;
+mod scheduler;
 mod secretbox;
 mod sniff;
 mod state;
@@ -51,6 +52,9 @@ async fn main() {
     // Nitro 00-db-ready 语义：bind 前完成初始化
     bootstrap::init_database(&state);
 
+    // 定时任务插件（审核处理器 + 每日维护 + 每小时重试 + 逾期检查）
+    scheduler::start(&state);
+
     let addr: SocketAddr = format!("{}:{}", state.config.host, state.config.port)
         .parse()
         .unwrap_or_else(|_| "0.0.0.0:8888".parse().unwrap());
@@ -64,9 +68,6 @@ async fn main() {
             std::process::exit(1);
         });
     log_info!("[Server] oneimg-rs v{} 监听 http://{}", env!("CARGO_PKG_VERSION"), addr);
-
-    // 内容审核处理器 + 定时任务（M7/M9 接线；此处保证编译期占位）
-    // scheduler::start(&state);
 
     axum::serve(listener, app)
         .await

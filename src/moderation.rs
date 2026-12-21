@@ -43,7 +43,7 @@ pub fn create_task(state: &Arc<AppState>, image_id: &str, image_uuid: &str, file
 }
 
 /// 崩溃恢复：processing → pending（清 claimToken）。
-fn recover_processing_tasks(state: &AppState) -> i64 {
+pub fn recover_processing_tasks(state: &AppState) -> i64 {
     let n = state.db.execute_tasks(
         "UPDATE moderation_tasks SET status = 'pending', claimToken = NULL, updatedAt = ?1 WHERE status = 'processing'",
         rusqlite::params![iso_now()],
@@ -91,6 +91,18 @@ pub fn start_processor(state: &Arc<AppState>) {
             }
         }
     });
+}
+
+/// 启动时接线（scheduler 调用，startModerationProcessor() 语义）：
+/// 先崩溃恢复，若有遗留任务则立即启动处理器；空队列保持待命（任务创建时自启）。
+pub fn ensure_started_at_boot(state: &Arc<AppState>) {
+    let recovered = recover_processing_tasks(state);
+    let backlog = state.db.count_tasks_by_status("pending")
+        + state.db.count_tasks_by_status("failed")
+        + recovered;
+    if backlog > 0 {
+        start_processor(state);
+    }
 }
 
 fn kick_queue(_state: &AppState) {
