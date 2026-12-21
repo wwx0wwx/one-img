@@ -90,7 +90,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y --no-install-recommends imagemagick python3-requests
           work=$(mktemp -d)
           mkdir -p "$work/db" "$work/uploads" "$work/cache"
-          sudo chown -R 1000:1000 "$work"
+          sudo chown -R 1000:1000 "$work/db" "$work/uploads" "$work/cache"
           docker run -d --name oneimg-ci \
             -p 127.0.0.1:18888:8888 \
             -v "$work/db:/app/db" \
