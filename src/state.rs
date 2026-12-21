@@ -157,6 +157,7 @@ pub struct AppState {
     /// listVisibleMedia 第一页缓存（page===1 && limit===20，LRU 32，按媒体代数失效）
     pub first_pages: Mutex<Vec<(String, u64, Value)>>,
     /// getMediaStats 缓存（60s，按媒体代数）
+    #[allow(clippy::type_complexity)]
     pub stats_cache: Mutex<(i64, Option<(u64, Value, Instant)>)>,
     /// 播放授权表（保序：Vec<(id, Grant)>）
     pub playback_grants: Mutex<Vec<(String, PlaybackGrant)>>,

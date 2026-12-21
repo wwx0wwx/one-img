@@ -434,9 +434,7 @@ mod tests {
     #[test]
     fn test_parse_multipart_two_files() {
         // 完整两文件表单：文件数超 1 → 400
-        let doubled = format!(
-            "--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\r\nAA\r\n--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"b.png\"\r\n\r\nBB\r\n--X--\r\n"
-        );
+        let doubled = "--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\r\nAA\r\n--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"b.png\"\r\n\r\nBB\r\n--X--\r\n";
         assert!(parse_multipart(doubled.as_bytes(), "X", 1000).is_err());
     }
 

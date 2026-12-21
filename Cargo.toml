@@ -1,9 +1,10 @@
 [package]
 name = "oneimg-rs"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
-description = "OneImg 个人媒体床服务端 —— github.com/wwx0wwx/oneimg-new v2.4.0 的 Rust 1:1 对等重写"
-license = "MIT"
+description = "OneImg — 面向个人自托管的轻量级 Rust 统一媒体床"
+license = "Apache-2.0"
+repository = "https://github.com/wwx0wwx/one-img"
 
 [[bin]]
 name = "oneimg-rs"

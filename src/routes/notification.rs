@@ -317,7 +317,7 @@ async fn test_notification_inner(state: &Arc<AppState>, headers: &HeaderMap, bod
                 &json!({
                     "service": str_field(&e, "service"),
                     "host": str_field(&e, "host"),
-                    "port": e.get("port").map(|v| crate::channels::js_string(v)).unwrap_or_default(),
+                    "port": e.get("port").map(crate::channels::js_string).unwrap_or_default(),
                     "secure": e.get("secure").map(|v| v.as_bool() == Some(true)).unwrap_or(false),
                     "user": str_field(&e, "user"),
                     "pass": unmask(e.get("pass"), current["email"]["pass"].as_str().unwrap_or("")),

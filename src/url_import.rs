@@ -198,7 +198,7 @@ pub async fn import_media_from_url(
         )));
     }
 
-    if let Some(len) = get_header("content-length").parse::<usize>().ok() {
+    if let Ok(len) = get_header("content-length").parse::<usize>() {
         if len > max_bytes {
             return Err(ApiError::bad_request(format!(
                 "无法下载媒体: 远程媒体大小超过限制（最大 {}MB）",

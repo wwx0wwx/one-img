@@ -554,16 +554,14 @@ async fn telegram_send(state: &Arc<AppState>, config: &Value, payload: &Value) -
     let is_video = payload["data"].get("uploaderType").and_then(|v| v.as_str()) == Some("video")
         || ["mp4", "webm", "mov"].contains(&format.to_lowercase().as_str());
 
-    let media_buffer = if !local_filename.is_empty() && !is_video {
-        read_local_media(state, &local_filename).await
-    } else if !local_filename.is_empty()
-        && is_video
-        && payload["data"]
-            .get("size")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            <= 20 * 1024 * 1024
-    {
+    let can_attach_local = !local_filename.is_empty()
+        && (!is_video
+            || payload["data"]
+                .get("size")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                <= 20 * 1024 * 1024);
+    let media_buffer = if can_attach_local {
         read_local_media(state, &local_filename).await
     } else {
         None

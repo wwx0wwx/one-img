@@ -188,6 +188,7 @@ pub async fn create_media_record(
     let uploads_dir = state.config.uploads_dir();
 
     // 图片压缩/转码与文件落盘放入 spawn_blocking，避免阻塞 Tokio 异步工作线程
+    #[allow(clippy::type_complexity)]
     let (buffer_len, final_format, is_webp, filename, path, mut width, mut height) = {
         let raw_buf = params.buffer.to_vec();
         let ext_clone = extension.clone();
@@ -304,16 +305,15 @@ pub async fn create_media_record(
 
     let mut record = media;
     // 审核任务创建失败 → moderationStatus: failed（fail-close）
-    if record.moderation_status == "pending" {
-        if crate::moderation::create_task(state, &record.id, &record.uuid, &record.filename, 0)
+    if record.moderation_status == "pending"
+        && crate::moderation::create_task(state, &record.id, &record.uuid, &record.filename, 0)
             .is_err()
-        {
-            record.moderation_status = "failed".to_string();
-            state.db.execute_media(
-                "UPDATE media SET moderationStatus = 'failed' WHERE _id = ?1",
-                rusqlite::params![record.id],
-            );
-        }
+    {
+        record.moderation_status = "failed".to_string();
+        state.db.execute_media(
+            "UPDATE media SET moderationStatus = 'failed' WHERE _id = ?1",
+            rusqlite::params![record.id],
+        );
     }
 
     let response = record.to_response(site_url);

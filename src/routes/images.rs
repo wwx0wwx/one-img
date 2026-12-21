@@ -32,7 +32,7 @@ pub async fn list(
         &axum::http::Uri::from_static("/api/images"),
         Some(addr),
     );
-    let result: Result<Value, ApiError> = (|| async {
+    let result: Result<Value, ApiError> = async {
         let page = js_parse_int(query.get("page").and_then(|v| v.as_str()).unwrap_or(""))
             .unwrap_or(1)
             .max(1);
@@ -84,7 +84,7 @@ pub async fn list(
                 "isAdmin": is_admin,
             }
         }))
-    })()
+    }
     .await;
     match result {
         Ok(v) => respond(Ok(v), &req.url),
@@ -107,11 +107,11 @@ pub async fn delete_media(
         &axum::http::Uri::from_static("/api/images/:id"),
         Some(addr),
     );
-    let result: Result<Value, ApiError> = (|| async {
+    let result: Result<Value, ApiError> = async {
         let user = crate::auth::require_auth_user(&state, &headers, "/api/images/:id")?;
         media_service::soft_delete_media(&state, &id, &user)?;
         Ok(json!({ "success": true, "message": "删除成功" }))
-    })()
+    }
     .await;
     match result {
         Ok(v) => respond(Ok(v), &req.url),
@@ -193,7 +193,7 @@ pub async fn nsfw_list(
         &axum::http::Uri::from_static("/api/images/nsfw"),
         Some(addr),
     );
-    let result: Result<Value, ApiError> = (|| async {
+    let result: Result<Value, ApiError> = async {
         crate::auth::require_admin(&state, &headers, "/api/images/nsfw")?;
         let page = js_parse_int(query.get("page").and_then(|v| v.as_str()).unwrap_or(""))
             .unwrap_or(1)
@@ -233,7 +233,7 @@ pub async fn nsfw_list(
                 }
             }
         }))
-    })()
+    }
     .await;
     match result {
         Ok(v) => respond(Ok(v), &req.url),

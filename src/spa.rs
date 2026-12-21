@@ -199,7 +199,7 @@ pub async fn handle_with_root(
     if body.contains("<script") {
         builder = builder.header("content-security-policy", csp_header(&nonce));
     }
-    let body = if method == &Method::HEAD {
+    let body = if method == Method::HEAD {
         Body::empty()
     } else {
         Body::from(body)
@@ -255,7 +255,7 @@ async fn serve_asset(
         .unwrap_or("")
         .to_lowercase();
     let content_type = asset_content_type(&ext);
-    let body = if method == &Method::HEAD {
+    let body = if method == Method::HEAD {
         Body::empty()
     } else {
         Body::from(bytes)

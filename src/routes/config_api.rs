@@ -103,7 +103,7 @@ async fn put_public_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Body
             if let Some(provider) = cs.get("provider").and_then(|p| p.as_str()) {
                 let provider_config = cs
                     .get("providers")
-                    .and_then(|ps| ps.get(provider).map(|p| p.clone()))
+                    .and_then(|ps| ps.get(provider).cloned())
                     .unwrap_or(json!({}));
                 policy::validate_provider_config(provider, &provider_config)
                     .map_err(ApiError::bad_request)?;

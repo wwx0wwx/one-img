@@ -29,8 +29,8 @@ pub fn save_uploaded_file(
     {
         Ok(mut f) => {
             use std::io::Write;
-            if let Err(e) = f.write_all(buffer) {
-                // 写入失败：删除半成品后抛错
+            if let Err(e) = f.write_all(buffer).and_then(|_| f.sync_data()) {
+                // 写入或落盘失败：删除半成品后抛错
                 let _ = std::fs::remove_file(&filepath);
                 return Err(ApiError::internal(format!("保存文件失败: {}", e)));
             }
@@ -516,10 +516,10 @@ fn run_magick_with_timeout(args: &[String], timeout_secs: u64) -> Result<Vec<u8>
     let stderr = err_thread.join().unwrap_or_default();
     if !status.success() || stdout.is_empty() {
         let msg = String::from_utf8_lossy(&stderr);
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("convert 失败: {}", msg.trim()),
-        ));
+        return Err(std::io::Error::other(format!(
+            "convert 失败: {}",
+            msg.trim()
+        )));
     }
     Ok(stdout)
 }

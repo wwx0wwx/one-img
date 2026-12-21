@@ -196,8 +196,8 @@ async fn put_settings_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Bo
     if has("backgroundBlur") {
         let raw = &body["backgroundBlur"];
         let parsed = match raw {
-            Value::Number(n) => n.as_f64().and_then(|f| Some(f as i64)),
-            Value::String(s) => crate::routes::blacklist::js_parse_int(&s),
+            Value::Number(n) => n.as_f64().map(|f| f as i64),
+            Value::String(s) => crate::routes::blacklist::js_parse_int(s),
             _ => None,
         };
         let blur = parsed.unwrap_or(0).clamp(0, 20);
@@ -303,7 +303,7 @@ pub async fn get_public(
         &axum::http::Uri::from_static("/api/settings/public"),
         Some(addr),
     );
-    let result: Result<Value, ApiError> = (|| async {
+    let result: Result<Value, ApiError> = async {
         let value = state.db.get_setting("appSettings");
         let str_or = |v: &Value, key: &str, default: &str| -> String {
             v.get(key).and_then(|x| x.as_str()).unwrap_or(default).to_string()
@@ -342,7 +342,7 @@ pub async fn get_public(
                 }))
             }
         }
-    })()
+    }
     .await;
     match result {
         Ok(v) => respond(Ok(v), &req.url),

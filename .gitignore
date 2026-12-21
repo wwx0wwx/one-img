@@ -1,6 +1,11 @@
 /target
-/data
-*.log
-db/
-uploads/
-cache/
+/db
+/uploads
+/cache
+.env
+*.swp
+/web/node_modules
+/web/.nuxt
+/web/.output
+/web/dist
+/tests/__pycache__

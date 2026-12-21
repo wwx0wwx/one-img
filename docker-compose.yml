@@ -1,11 +1,16 @@
 services:
   oneimg:
-    build: .
-    image: oneimg-rs:latest
+    # 推荐直接使用 CI 自动发布的预构建镜像（低配 VPS 无需本地编译 Rust）；
+    # 如需本地从源码构建，运行：docker compose up -d --build
+    image: ghcr.io/wwx0wwx/one-img:latest
+    build:
+      context: .
+      args:
+        APP_VERSION: "0.1.2"
     container_name: oneimg-rs
     restart: unless-stopped
     ports:
-      # 容器内监听端口（PORT）与映射保持一致：8888
+      # 默认仅绑定本机回环地址，配合反代（nginx / Caddy / Cloudflare Tunnel）对外暴露
       - "127.0.0.1:8888:8888"
     # 首次启动前请先创建并授权目录给 UID 1000（容器 oneimg 用户）：
     # mkdir -p db uploads cache && chown -R 1000:1000 db uploads cache
@@ -25,7 +30,7 @@ services:
       - NSFWDET_API_KEY=${NSFWDET_API_KEY:-}
       - NSFW_DETECTOR_API_KEY=${NSFW_DETECTOR_API_KEY:-}
       - TELEGRAM_API_URL=${TELEGRAM_API_URL:-}
-      # 前端静态产物目录（镜像内已内置，一般无需覆盖）
+      - ONEIMG_DATA_DIR=/app
       - ONEIMG_FRONTEND_DIR=/app/frontend
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8888/api/settings/public"]

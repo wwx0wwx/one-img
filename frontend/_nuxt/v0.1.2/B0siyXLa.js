@@ -1,0 +1,2 @@
+//# allFunctionsCalledOnLoad
+function e(e){return e?e<1024?e+` B`:e<1048576?(e/1024).toFixed(1)+` KB`:e<0x40000000?(e/1048576).toFixed(1)+` MB`:(e/0x40000000).toFixed(2)+` GB`:`0 B`}function t(e){return e?new Date(e).toLocaleDateString(`zh-CN`,{year:`numeric`,month:`2-digit`,day:`2-digit`,hour:`2-digit`,minute:`2-digit`}):``}export{e as n,t};

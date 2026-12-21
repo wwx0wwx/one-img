@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-linux-tarball:
+    name: Build Linux x86_64 release bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build static frontend with tag-scoped assets prefix
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          NUXT_APP_BUILD_ASSETS_DIR="/_nuxt/${GITHUB_REF_NAME}/" bash scripts/build-frontend.sh "$version"
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package tarball and SHA256SUMS
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          stage="oneimg-rs-${tag}-linux-x86_64"
+          mkdir -p "$stage/scripts"
+          install -m 0755 target/release/oneimg-rs "$stage/oneimg-rs"
+          cp -a frontend "$stage/frontend"
+          cp -a scripts/backup.sh scripts/restore.sh "$stage/scripts/"
+          cp -a LICENSE README.md docker-compose.yml "$stage/"
+          tar -czf "${stage}.tar.gz" "$stage"
+          sha256sum "${stage}.tar.gz" > "${stage}.tar.gz.sha256"
+
+      - name: Upload assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            oneimg-rs-*-linux-x86_64.tar.gz
+            oneimg-rs-*-linux-x86_64.tar.gz.sha256
+
+  docker-publish:
+    name: Publish Docker image to GHCR
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref, '-') }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: |
+            APP_VERSION=${{ steps.meta.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -112,7 +112,7 @@ pub fn parse_ipv6_hextets(addr: &str) -> Option<Vec<u16>> {
             return None;
         }
         let mut out = left;
-        out.extend(std::iter::repeat(0u16).take(zeros));
+        out.extend(std::iter::repeat_n(0u16, zeros));
         out.extend(right);
         return Some(out);
     }

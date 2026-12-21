@@ -57,8 +57,8 @@ pub async fn cleanup(
         };
         Ok(json!({
             "revision": revision,
-            "items": items.iter().map(|m| project(m)).collect::<Vec<_>>(),
-            "failed": failed.iter().map(|m| project(m)).collect::<Vec<_>>(),
+            "items": items.iter().map(&project).collect::<Vec<_>>(),
+            "failed": failed.iter().map(project).collect::<Vec<_>>(),
         }))
     })()
     .await;

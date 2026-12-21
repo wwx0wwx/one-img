@@ -38,7 +38,7 @@ fn read_stdin_password() -> Result<String, String> {
         .map_err(|e| format!("读取标准输入失败: {}", e))?;
     let password = buf.trim_end_matches(['\r', '\n']).to_string();
     let len = password.chars().count();
-    if len < 8 || len > 128 || password.contains('\r') || password.contains('\n') {
+    if !(8..=128).contains(&len) || password.contains('\r') || password.contains('\n') {
         return Err("请提供用户名和 8-128 位单行密码".to_string());
     }
     Ok(password)
@@ -243,13 +243,8 @@ pub fn check_data(args: &[String]) -> i32 {
     for arg in args {
         match arg.as_str() {
             "--strict" => strict = true,
-            other if !other.starts_with('-') => {
-                if root.is_none() {
-                    root = Some(std::path::PathBuf::from(other));
-                } else {
-                    eprintln!("用法: oneimg-rs check-data [目录] [--strict]");
-                    return 2;
-                }
+            other if !other.starts_with('-') && root.is_none() => {
+                root = Some(std::path::PathBuf::from(other));
             }
             _ => {
                 eprintln!("用法: oneimg-rs check-data [目录] [--strict]");

@@ -1,0 +1,166 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust fmt, clippy, unit & storage regression
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install runtime tools (ffmpeg, imagemagick, rsync, requests)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg imagemagick rsync python3-requests
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust test suite
+        run: cargo test -- --test-threads=1
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Run 13-point storage, WAL backup & integrity regression
+        run: python3 tests/storage_regression.py --repo . --binary ./target/release/oneimg-rs
+
+  frontend:
+    name: Frontend lint & static generate (web/)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install dependencies
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint frontend
+        working-directory: web
+        run: pnpm lint
+
+      - name: Generate static SPA
+        working-directory: web
+        env:
+          NUXT_TELEMETRY_DISABLED: "1"
+          CI: "1"
+          NUXT_APP_BUILD_ASSETS_DIR: "/_nuxt/ci-check/"
+        run: pnpm generate
+
+  docker-smoke:
+    name: Docker build & in-container WebP/TIFF smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Docker image from source
+        run: docker build --build-arg APP_VERSION=ci -t oneimg-rs:ci .
+
+      - name: Run container & verify health, 4000x3000 WebP compression, and multi-page TIFF preview
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends imagemagick python3-requests
+          work=$(mktemp -d)
+          mkdir -p "$work/db" "$work/uploads" "$work/cache"
+          sudo chown -R 1000:1000 "$work"
+          docker run -d --name oneimg-ci \
+            -p 127.0.0.1:18888:8888 \
+            -v "$work/db:/app/db" \
+            -v "$work/uploads:/app/uploads" \
+            -v "$work/cache:/app/cache" \
+            -e JWT_SECRET="$(openssl rand -hex 32)" \
+            -e ONEIMG_SECRET_KEY="$(openssl rand -hex 32)" \
+            oneimg-rs:ci
+          trap 'docker rm -f oneimg-ci >/dev/null 2>&1 || true; sudo rm -rf "$work"' EXIT
+
+          python3 - "$work" <<'PY'
+          import re, secrets, subprocess, sys, time
+          from pathlib import Path
+          import requests
+
+          work = Path(sys.argv[1])
+          base = 'http://127.0.0.1:18888/api/'
+          s = requests.Session()
+          for _ in range(120):
+              try:
+                  if s.get(base + 'settings/public', timeout=2).ok:
+                      break
+              except requests.RequestException:
+                  pass
+              time.sleep(0.25)
+          else:
+              raise SystemExit('container failed to become healthy')
+
+          # Verify SPA shell uses /_nuxt/ci/ and no-store cache headers
+          home = s.get('http://127.0.0.1:18888/', timeout=5)
+          assert home.status_code == 200
+          assert '/_nuxt/ci/' in home.text, 'missing versioned asset prefix in container HTML'
+          assert 'no-store' in home.headers.get('cache-control', '')
+
+          logs = subprocess.check_output(['docker', 'logs', 'oneimg-ci'], stderr=subprocess.STDOUT, text=True)
+          pw = re.search(r'OneImg@[A-Za-z0-9_-]+', logs)[0]
+          tok = s.post(base + 'auth/login', json={'username': 'oneimg-admin', 'password': pw}, timeout=10).json()['data']['token']
+          s.headers.update(Authorization='Bearer ' + tok)
+          new_pw = 'CiAdmin_' + secrets.token_urlsafe(12)
+          tok = s.put(base + 'admin/password', json={'oldPassword': pw, 'newPassword': new_pw}, timeout=10).json()['data']['token']
+          s.headers.update(Authorization='Bearer ' + tok)
+
+          # Enable WebP compression q=80 and verify 4000x3000 JPEG compresses cleanly inside container
+          rev = s.get(base + 'upload-policy', timeout=10).json()['data']['revision']
+          s.put(base + 'upload-policy', json={
+              'revision': rev,
+              'processing': {'enableCompression': True, 'quality': 80, 'convertTo': 'webp'}
+          }, timeout=10).raise_for_status()
+
+          big_jpg = work / 'big.jpg'
+          subprocess.run(['convert', '-size', '4000x3000', '-seed', '7', 'plasma:fractal', '-quality', '85', str(big_jpg)], check=True)
+          orig_size = big_jpg.stat().st_size
+          up = s.post(base + 'upload/private', files={'file': ('BigPhoto.JPG', big_jpg.read_bytes(), 'image/jpeg')}, data={'visibility': 'public'}, timeout=30)
+          up.raise_for_status()
+          d = up.json()['data']
+          assert d['format'] == 'webp', f'expected webp, got {d}'
+          assert d['size'] < orig_size, f'container WebP bloated: {d["size"]} >= {orig_size}'
+          print(f'CONTAINER_WEBP_OK: {orig_size} -> {d["size"]} ({d["size"]/orig_size:.2f}x)')
+
+          # Upload 3-page TIFF -> verify original stays 3 pages AND ?preview=1 returns 200 image/png
+          multi_tiff = work / 'multi.tiff'
+          subprocess.run(['convert', '-size', '180x120', 'xc:navy', 'xc:gold', 'xc:red', '-depth', '8', '-type', 'TrueColor', '-compress', 'none', str(multi_tiff)], check=True)
+          raw_tiff = multi_tiff.read_bytes()
+          ut = s.post(base + 'upload/private', files={'file': ('Scan3.TIFF', raw_tiff, 'image/tiff')}, data={'visibility': 'public'}, timeout=20)
+          ut.raise_for_status()
+          td = ut.json()['data']
+          assert td['format'] == 'tiff'
+          got_orig = s.get(f'http://127.0.0.1:18888/i/{td["filename"]}', timeout=15)
+          assert got_orig.status_code == 200 and got_orig.content == raw_tiff
+          got_prev = s.get(f'http://127.0.0.1:18888/i/{td["filename"]}?preview=1', timeout=15)
+          assert got_prev.status_code == 200 and got_prev.headers.get('content-type', '').startswith('image/png')
+          print('CONTAINER_TIFF_PREVIEW_OK')
+          PY

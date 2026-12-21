@@ -238,6 +238,7 @@ fn escape_html(value: &str) -> String {
 }
 
 /// shared/mediaLinks.js formatMediaLink 对等。
+#[allow(clippy::too_many_arguments)]
 pub fn format_media_link(
     uuid: &str,
     format: &str,

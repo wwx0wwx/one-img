@@ -211,6 +211,7 @@ pub async fn pinned_fetch(
 }
 
 /// 使用已校验的 IP 列表发起钉死连接请求（避免调用方二次 DNS 解析）。
+#[allow(clippy::too_many_arguments)]
 pub async fn pinned_fetch_with_addrs(
     url: url::Url,
     host: &str,

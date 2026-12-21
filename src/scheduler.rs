@@ -54,14 +54,19 @@ pub fn start(state: &Arc<AppState>) {
     );
 }
 
-/// 每日维护主体（isMaintenanceRunning 防重入）。
+/// 每日维护主体（isMaintenanceRunning RAII 防重入，panic 安全）。
 pub fn daily_maintenance(state: &Arc<AppState>) {
     if IS_MAINTENANCE_RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let result = run_daily_maintenance(state);
-    IS_MAINTENANCE_RUNNING.store(false, Ordering::SeqCst);
-    if let Err(e) = result {
+    struct MaintenanceGuard;
+    impl Drop for MaintenanceGuard {
+        fn drop(&mut self) {
+            IS_MAINTENANCE_RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = MaintenanceGuard;
+    if let Err(e) = run_daily_maintenance(state) {
         crate::log_error!("[Scheduler] 每日维护出错: {}", e);
     }
 }
@@ -154,19 +159,19 @@ pub fn cleanup_orphan_preview_cache(state: &AppState) -> i64 {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                if now_ms.saturating_sub(mtime_ms) > 60 * 60 * 1000 {
-                    if std::fs::remove_file(&full_path).is_ok() {
-                        removed += 1;
-                    }
+                if now_ms.saturating_sub(mtime_ms) > 60 * 60 * 1000
+                    && std::fs::remove_file(&full_path).is_ok()
+                {
+                    removed += 1;
                 }
             }
             continue;
         }
         if let Some(source_name) = name.strip_suffix(".preview.png") {
-            if source_name.is_empty() || !uploads_dir.join(source_name).exists() {
-                if std::fs::remove_file(&full_path).is_ok() {
-                    removed += 1;
-                }
+            if (source_name.is_empty() || !uploads_dir.join(source_name).exists())
+                && std::fs::remove_file(&full_path).is_ok()
+            {
+                removed += 1;
             }
         }
     }

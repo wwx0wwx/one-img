@@ -308,6 +308,7 @@ pub fn send_login_notification(state: Arc<AppState>, username: &str, ip: &str, u
 }
 
 /// 上传通知。
+#[allow(clippy::too_many_arguments)]
 pub fn send_upload_notification(
     state: Arc<AppState>,
     media_id: &str,

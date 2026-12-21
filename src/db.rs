@@ -547,6 +547,7 @@ impl Db {
         .unwrap_or(0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_user_set(
         &self,
         id: &str,
@@ -918,6 +919,7 @@ impl Db {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_apikey_set(
         &self,
         id: &str,

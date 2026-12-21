@@ -1,0 +1,1 @@
+import{_ as e,g as t,m as n}from"#entry";var r=t(async t=>{if(!localStorage.getItem(`token`))return e(`/login?redirect=${encodeURIComponent(t.fullPath)}`);if(t.meta.adminOnly){let{useAuthStore:t}=await n(async()=>{let{useAuthStore:e}=await import(`#entry`).then(e=>e.t);return{useAuthStore:e}},[],import.meta.url);if(!t().isAdmin)return e(`/`)}});export{r as default};

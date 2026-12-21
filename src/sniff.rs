@@ -2,7 +2,7 @@
 //! - 图片：魔数 + 头部解析（JPEG/PNG/GIF/WEBP/AVIF/TIFF 走 image 头解析；
 //!   BMP 手动校验 24/32 位未压缩；ICO/CUR 魔数；严格 SVG）
 //! - 视频：ISO BMFF ftyp 品牌白名单；EBML 头
-//! 返回 normalizeExtension 后格式，无法识别返回 None。
+//!   返回 normalizeExtension 后格式，无法识别返回 None。
 
 use std::io::Cursor;
 
@@ -122,7 +122,7 @@ fn sniff_avif(buffer: &[u8]) -> bool {
 
 /// AVIF/HEIF 容器里找 ispe box 的宽高。
 pub fn avif_dimensions(buffer: &[u8]) -> Option<(u32, u32)> {
-    find_ispe(buffer).map(|(w, h)| (w, h))
+    find_ispe(buffer)
 }
 
 fn find_ispe(buffer: &[u8]) -> Option<(u32, u32)> {
@@ -477,13 +477,13 @@ mod tests {
     #[test]
     fn test_sniff_ico_bmp() {
         let mut ico = vec![0u8, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0];
-        ico.extend(std::iter::repeat(0).take(16));
+        ico.extend(std::iter::repeat_n(0, 16));
         assert_eq!(sniff_media_format(&ico, "image").unwrap(), "ico");
 
         // 24 位未压缩 BMP（54 字节头 + 像素数据）
         let (w, h) = (4u32, 3u32);
         let offset = 54u32;
-        let row_bytes = ((w as usize * 3) + 3) / 4 * 4;
+        let row_bytes = (w as usize * 3).div_ceil(4) * 4;
         let data_len = row_bytes * h as usize;
         let file_size = 54 + data_len;
         let mut bmp = vec![0u8; 54 + data_len];
@@ -506,24 +506,24 @@ mod tests {
         // mp4 isom 品牌
         let mut mp4 = vec![0u8, 0, 0, 32];
         mp4.extend_from_slice(b"ftypisom");
-        mp4.extend(std::iter::repeat(0).take(16));
+        mp4.extend(std::iter::repeat_n(0, 16));
         assert_eq!(sniff_media_format(&mp4, "video").unwrap(), "mp4");
 
         // mov
         let mut mov = vec![0u8, 0, 0, 32];
         mov.extend_from_slice(b"ftypqt  ");
-        mov.extend(std::iter::repeat(0).take(16));
+        mov.extend(std::iter::repeat_n(0, 16));
         assert_eq!(sniff_media_format(&mov, "video").unwrap(), "mov");
 
         // 拒绝 heic 品牌
         let mut heic = vec![0u8, 0, 0, 32];
         heic.extend_from_slice(b"ftypheic");
-        heic.extend(std::iter::repeat(0).take(16));
+        heic.extend(std::iter::repeat_n(0, 16));
         assert!(sniff_media_format(&heic, "video").is_none());
 
         // webm EBML
         let mut webm = vec![0x1a, 0x45, 0xdf, 0xa3, 0x96];
-        webm.extend(std::iter::repeat(0).take(24));
+        webm.extend(std::iter::repeat_n(0, 24));
         assert_eq!(sniff_media_format(&webm, "video").unwrap(), "webm");
     }
 
