@@ -24,6 +24,13 @@ struct UploadOwner {
     api_key_id: Option<String>,
 }
 
+/// 早退（未消费请求体即回错）前排空 body——Node http 自动排水语义，
+/// 避免 hyper 关闭未读连接导致客户端 EPIPE。
+async fn early_exit<T>(body: Body, err: ApiError) -> Result<T, ApiError> {
+    crate::body::drain_body(body, 30_000).await;
+    Err(err)
+}
+
 /// 解析上传身份：Bearer 优先，否则 X-API-Key（仅请求头）。
 async fn resolve_upload_owner(state: &Arc<AppState>, headers: &HeaderMap) -> Result<UploadOwner, ApiError> {
     if let Some(auth) = crate::auth::get_auth_user(state, headers) {
@@ -132,20 +139,24 @@ pub async fn upload_private(
 async fn upload_private_inner(state: &Arc<AppState>, headers: &HeaderMap, req: &crate::routes::Req, body: Body) -> Api {
     let client_ip = req.ip.clone();
     let result: Api = async {
-        let owner = resolve_upload_owner(state, headers).await?;
+        let owner = match resolve_upload_owner(state, headers).await {
+            Ok(o) => o,
+            Err(e) => return early_exit(body, e).await,
+        };
 
         if state.db.is_blacklisted(&crate::routes::blacklist::normalize_blacklist_ip(&client_ip)) {
-            return Err(ApiError::forbidden("您的 IP 已被禁止上传"));
+            return early_exit(body, ApiError::forbidden("您的 IP 已被禁止上传")).await;
         }
         let policy = policy::get_upload_policy(&state.db);
         let upload_config = policy::processing_to_flat(&policy["processing"]);
 
         let rl = state.check_rate_limit("private", &client_ip, policy::policy_limit_number(&policy, "authenticatedPerMin"));
         if !rl.allowed {
-            return Err(ApiError::rate_limited(format!(
-                "请求过于频繁，请 {} 秒后重试",
-                rl.retry_after.unwrap_or(60)
-            )));
+            return early_exit(
+                body,
+                ApiError::rate_limited(format!("请求过于频繁，请 {} 秒后重试", rl.retry_after.unwrap_or(60))),
+            )
+            .await;
         }
 
         let moderation_enabled = policy["contentSafety"]["enabled"].as_bool().unwrap_or(false);
@@ -277,25 +288,26 @@ async fn upload_public_inner(state: &Arc<AppState>, headers: &HeaderMap, req: &c
     let result: Api = async {
         // assertAnonymousUploadAllowed：黑名单 → 开关门禁
         if state.db.is_blacklisted(&crate::routes::blacklist::normalize_blacklist_ip(&client_ip)) {
-            return Err(ApiError::forbidden("您的 IP 已被禁止上传"));
+            return early_exit(body, ApiError::forbidden("您的 IP 已被禁止上传")).await;
         }
         let policy = policy::get_upload_policy(&state.db);
         if !policy["allowAnonymousUpload"].as_bool().unwrap_or(false) {
-            return Err(ApiError::forbidden("当前未开放匿名公开上传"));
+            return early_exit(body, ApiError::forbidden("当前未开放匿名公开上传")).await;
         }
         let upload_config = policy::processing_to_flat(&policy["processing"]);
 
         let rl = state.check_rate_limit("public", &client_ip, policy::policy_limit_number(&policy, "anonymousPerMin"));
         if !rl.allowed {
-            return Err(ApiError::rate_limited(format!(
-                "请求过于频繁，请 {} 秒后重试",
-                rl.retry_after.unwrap_or(60)
-            )));
+            return early_exit(
+                body,
+                ApiError::rate_limited(format!("请求过于频繁，请 {} 秒后重试", rl.retry_after.unwrap_or(60))),
+            )
+            .await;
         }
 
         if !policy["allowConcurrent"].as_bool().unwrap_or(false) {
             if !state.check_public_concurrency(&client_ip) {
-                return Err(ApiError::rate_limited("请等待上一项媒体上传完成"));
+                return early_exit(body, ApiError::rate_limited("请等待上一项媒体上传完成")).await;
             }
             state.mark_upload_start("public", &client_ip);
             concurrency_acquired = true;
@@ -420,19 +432,23 @@ pub async fn upload_url(
 }
 
 async fn upload_url_inner(state: &Arc<AppState>, headers: &HeaderMap, req: &crate::routes::Req, body: Body) -> Api {
-    let (owner_id, owner_name, owner_role, api_key_id, uploaded_by_type) = resolve_import_owner(state, headers).await?;
+    let (owner_id, owner_name, owner_role, api_key_id, uploaded_by_type) = match resolve_import_owner(state, headers).await {
+        Ok(o) => o,
+        Err(e) => return early_exit(body, e).await,
+    };
 
     let client_ip = req.ip.clone();
     if state.db.is_blacklisted(&crate::routes::blacklist::normalize_blacklist_ip(&client_ip)) {
-        return Err(ApiError::forbidden("您的 IP 已被禁止上传"));
+        return early_exit(body, ApiError::forbidden("您的 IP 已被禁止上传")).await;
     }
     let policy = policy::get_upload_policy(&state.db);
     let rl = state.check_rate_limit("urlimport", &client_ip, policy::policy_limit_number(&policy, "urlImportPerMin"));
     if !rl.allowed {
-        return Err(ApiError::rate_limited(format!(
-            "导入请求过于频繁，请 {} 秒后重试",
-            rl.retry_after.unwrap_or(60)
-        )));
+        return early_exit(
+            body,
+            ApiError::rate_limited(format!("导入请求过于频繁，请 {} 秒后重试", rl.retry_after.unwrap_or(60))),
+        )
+        .await;
     }
 
     let body_json = crate::body::read_upload_json(body, headers, 128 * 1024, 15_000, 30_000).await?;
@@ -682,19 +698,23 @@ async fn upload_urls_prepare(
     req: &crate::routes::Req,
     body: Body,
 ) -> Result<UrlsPrepared, ApiError> {
-    let user = crate::auth::require_auth_user(state, headers, "/api/upload/urls")?;
+    let user = match crate::auth::require_auth_user(state, headers, "/api/upload/urls") {
+        Ok(u) => u,
+        Err(e) => return early_exit(body, e).await,
+    };
 
     let client_ip = req.ip.clone();
     if state.db.is_blacklisted(&crate::routes::blacklist::normalize_blacklist_ip(&client_ip)) {
-        return Err(ApiError::forbidden("您的 IP 已被禁止上传"));
+        return early_exit(body, ApiError::forbidden("您的 IP 已被禁止上传")).await;
     }
     let policy = policy::get_upload_policy(&state.db);
     let rl = state.check_rate_limit("urlimport", &client_ip, policy::policy_limit_number(&policy, "urlImportPerMin"));
     if !rl.allowed {
-        return Err(ApiError::rate_limited(format!(
-            "导入请求过于频繁，请 {} 秒后重试",
-            rl.retry_after.unwrap_or(60)
-        )));
+        return early_exit(
+            body,
+            ApiError::rate_limited(format!("导入请求过于频繁，请 {} 秒后重试", rl.retry_after.unwrap_or(60))),
+        )
+        .await;
     }
 
     let body_json = crate::body::read_upload_json(body, headers, 128 * 1024, 15_000, 30_000).await?;

@@ -63,6 +63,7 @@ pub async fn read_upload_json(
 
     if let Some(len) = content_length(headers) {
         if len > max_bytes as u64 {
+            drain_body(body, idle_timeout_ms).await;
             return Err(too_big());
         }
     }
@@ -87,7 +88,36 @@ pub fn content_length(headers: &HeaderMap) -> Option<u64> {
         .and_then(|v| v.parse::<u64>().ok())
 }
 
-/// 流式读取字节，可选空闲/总超时。超过 max_bytes 时立即中断（413 由调用方映射）。
+/// 早退响应前排空请求体（Node http 自动排水；上限 16MB，空闲 30s 防挂死）。
+pub async fn drain_body(body: Body, idle_timeout_ms: u64) {
+    use futures::StreamExt;
+    let mut stream = body.into_data_stream();
+    drain_remaining(&mut stream, idle_timeout_ms).await;
+}
+
+async fn drain_remaining<S>(stream: &mut S, idle_timeout_ms: u64)
+where
+    S: futures::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin + ?Sized,
+{
+    use futures::StreamExt;
+    let mut drained: usize = 0;
+    const DRAIN_HARD_CAP: usize = 16 * 1024 * 1024;
+    while drained < DRAIN_HARD_CAP {
+        let next = stream.next();
+        let mut fut = std::pin::pin!(next);
+        let polled = tokio::select! {
+            chunk = &mut fut => chunk,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(idle_timeout_ms.max(30_000))) => break,
+        };
+        match polled {
+            Some(Ok(bytes)) => drained += bytes.len(),
+            _ => break,
+        }
+    }
+}
+
+/// 流式读取字节，可选空闲/总超时。超过 max_bytes 时先排空剩余（Node http
+/// 自动排水语义，防 hyper 关闭连接致客户端 EPIPE）再由调用方映射 413。
 pub async fn read_bytes(
     mut body: Body,
     _headers: &HeaderMap,
@@ -116,6 +146,7 @@ pub async fn read_bytes(
                 Some(Ok(bytes)) => {
                     size += bytes.len();
                     if size > max_bytes {
+                        drain_remaining(&mut stream, idle_timeout_ms.unwrap_or(86_400_000)).await;
                         return Err(ApiError::too_large("__BODY_TOO_LARGE__"));
                     }
                     chunks.push(bytes.to_vec());

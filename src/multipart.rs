@@ -42,6 +42,8 @@ pub async fn parse_form_data(body: Body, headers: &HeaderMap, limit: usize) -> R
     let max_bytes = limit.min(100 * 1024 * 1024);
     if let Some(len) = crate::body::content_length(headers) {
         if len > (max_bytes as u64) + 65536 {
+            // 早退 413 前排空请求体（Node http 自动排水语义，防客户端 EPIPE）
+            crate::body::drain_body(body, 30_000).await;
             return Err(too_big());
         }
     }
