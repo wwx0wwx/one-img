@@ -1,0 +1,375 @@
+//! /api/upload/private|public：multipart 与 JSON/base64 双通道上传（含黑名单/限流/并发/槽位门禁）。
+
+use axum::body::Body;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{header, HeaderMap};
+use axum::response::Response;
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use crate::error::ApiError;
+use crate::media_service::{self, CreateMediaParams};
+use crate::models::User;
+use crate::policy;
+use crate::routes::{ctx, respond, Api};
+use crate::state::AppState;
+
+const MAX_BASE64_SIZE: usize = 12 * 1024 * 1024;
+
+struct UploadOwner {
+    user: User,
+    role: String,
+    uploaded_by_type: String,
+    api_key_id: Option<String>,
+}
+
+/// 解析上传身份：Bearer 优先，否则 X-API-Key（仅请求头）。
+async fn resolve_upload_owner(state: &Arc<AppState>, headers: &HeaderMap) -> Result<UploadOwner, ApiError> {
+    if let Some(auth) = crate::auth::get_auth_user(state, headers) {
+        let user = state
+            .db
+            .find_user_by_id(&auth.id)
+            .ok_or_else(|| ApiError::unauthorized("未登录或登录已失效"))?;
+        let role = if user.role == "admin" { "admin".to_string() } else { "user".to_string() };
+        return Ok(UploadOwner { user, role, uploaded_by_type: "user".to_string(), api_key_id: None });
+    }
+
+    let api_key = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if api_key.is_empty() {
+        return Err(ApiError::unauthorized("未登录且缺少 API Key（请通过 X-API-Key 请求头传递）"));
+    }
+    let hash = crate::routes::apikeys::hash_api_key(api_key);
+    let key_doc = state
+        .db
+        .find_apikey_by_hash_enabled(&hash)
+        .ok_or_else(|| ApiError::unauthorized("API Key 无效或已禁用"))?;
+    if key_doc.owner_user_id.is_none() {
+        return Err(ApiError::bad_request("该 API Key 尚未绑定用户，无法上传私有媒体"));
+    }
+    let owner_user = state
+        .db
+        .find_user_by_id_active(key_doc.owner_user_id.as_deref().unwrap())
+        .ok_or_else(|| ApiError::forbidden("API Key 绑定的用户不存在或已被禁用"))?;
+    let role = if owner_user.role == "admin" { "admin".to_string() } else { "user".to_string() };
+    Ok(UploadOwner {
+        user: owner_user,
+        role,
+        uploaded_by_type: "api-key".to_string(),
+        api_key_id: Some(key_doc.id),
+    })
+}
+
+fn parse_base64_media(base64_string: &str) -> Result<(Vec<u8>, String, String), String> {
+    let trimmed = base64_string.trim();
+    if trimmed.is_empty() {
+        return Err("无效的 base64 数据".to_string());
+    }
+    let mut data = trimmed.to_string();
+    let mut format = "png".to_string();
+    let mut mime_type = "image/png".to_string();
+
+    // data:...;base64,<payload>
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        // ^data:([a-zA-Z0-9/+.-]+)(?:;[^;,]*)*;base64,([\s\S]+)$
+        let parts: Vec<&str> = rest.splitn(2, ";base64,").collect();
+        if parts.len() == 2 {
+            let mime = parts[0];
+            if !mime.is_empty()
+                && mime
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '+' || c == '.' || c == '-')
+            {
+                mime_type = mime.to_lowercase();
+                format = {
+                    let f = crate::formats::extension_from_mime(&mime_type);
+                    if f.is_empty() { "png".to_string() } else { f }
+                };
+                data = parts[1].to_string();
+            }
+        }
+    }
+    // 去除全部空白
+    data.retain(|c| !c.is_whitespace());
+
+    if data.len() > ((MAX_BASE64_SIZE as f64) / 0.75).ceil() as usize {
+        return Err(format!("base64 媒体大小超过限制（最大 {}MB）", 12));
+    }
+    use base64::Engine;
+    let buffer = base64::engine::general_purpose::STANDARD
+        .decode(&data)
+        .map_err(|_| "无效的 base64 数据".to_string())?;
+    if buffer.is_empty() {
+        return Err("无效的 base64 数据".to_string());
+    }
+    if buffer.len() > MAX_BASE64_SIZE {
+        return Err(format!("base64 媒体大小超过限制（最大 {}MB）", 12));
+    }
+    Ok((buffer, format, mime_type))
+}
+
+pub async fn upload_private(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/upload/private"), Some(addr));
+    // upload-cap 槽位（POST 通道并发 2）
+    if !state.acquire_upload_slot("authenticated") {
+        let err = ApiError::rate_limited("正在处理其他媒体，请稍后重试");
+        let resp = crate::error::render_error(&err, &req.url);
+        return resp;
+    }
+    let result = upload_private_inner(&state, &headers, &req, body).await;
+    state.release_upload_slot("authenticated");
+    respond(result, &req.url)
+}
+
+async fn upload_private_inner(state: &Arc<AppState>, headers: &HeaderMap, req: &crate::routes::Req, body: Body) -> Api {
+    let client_ip = req.ip.clone();
+    let result: Api = async {
+        let owner = resolve_upload_owner(state, headers).await?;
+
+        if state.db.is_blacklisted(&crate::routes::blacklist::normalize_blacklist_ip(&client_ip)) {
+            return Err(ApiError::forbidden("您的 IP 已被禁止上传"));
+        }
+        let policy = policy::get_upload_policy(&state.db);
+        let upload_config = policy::processing_to_flat(&policy["processing"]);
+
+        let rl = state.check_rate_limit("private", &client_ip, policy::policy_limit_number(&policy, "authenticatedPerMin"));
+        if !rl.allowed {
+            return Err(ApiError::rate_limited(format!(
+                "请求过于频繁，请 {} 秒后重试",
+                rl.retry_after.unwrap_or(60)
+            )));
+        }
+
+        let moderation_enabled = policy["contentSafety"]["enabled"].as_bool().unwrap_or(false);
+
+        let content_type = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+
+        let mut file: Option<(Vec<u8>, String, String)> = None; // (buffer, filename, mimetype)
+        let mut visibility = "private".to_string();
+
+        if content_type.contains("application/json") {
+            let role_limit = media_service::get_max_file_size_for_role(&policy, &owner.role) as usize;
+            let max_bytes = std::cmp::min(16 * 1024 * 1024, ((role_limit as f64) * 4.0 / 3.0).ceil() as usize + 65536);
+            let body_json = crate::body::read_upload_json(body, headers, max_bytes, 15_000, 120_000).await?;
+            if body_json.get("visibility").and_then(|v| v.as_str()) == Some("public") {
+                visibility = "public".to_string();
+            }
+            if let Some(b64) = body_json.get("base64").and_then(|v| v.as_str()) {
+                let (buffer, format, mime) = parse_base64_media(b64)
+                    .map_err(|e| ApiError::bad_request(format!("base64 媒体数据无效: {}", e)))?;
+                let filename = body_json
+                    .get("filename")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("media.{}", format));
+                file = Some((buffer, filename, mime));
+            }
+        } else {
+            let form = crate::multipart::parse_form_data(body, headers, media_service::get_max_file_size_for_role(&policy, &owner.role) as usize).await?;
+            if form.visibility.as_deref() == Some("public") {
+                visibility = "public".to_string();
+            }
+            file = Some((form.file.buffer, form.file.original_filename, form.file.mimetype));
+        }
+
+        let (buffer, filename, mimetype) = file
+            .ok_or_else(|| ApiError::bad_request("请选择要上传的媒体，支持 multipart/form-data 或 JSON 格式的 base64 字符串"))?;
+
+        let validated = media_service::validate_media_by_config(
+            state,
+            &filename,
+            &mimetype,
+            &buffer,
+            &owner.role,
+            &policy,
+            false,
+        )?;
+
+        let _ = validated;
+        let site_url = media_service::resolve_site_url(state, headers);
+        let (record, response) = media_service::create_media_record(
+            state,
+            &site_url,
+            CreateMediaParams {
+                original_filename: &filename,
+                mimetype: &mimetype,
+                buffer: &buffer,
+                owner_id: Some(owner.user.id.clone()),
+                owner_name: owner.user.username.clone(),
+                owner_role: owner.role.clone(),
+                uploaded_by_type: &owner.uploaded_by_type,
+                visibility,
+                upload_config,
+                enable_moderation: moderation_enabled,
+                source_url: String::new(),
+                api_key_id: owner.api_key_id,
+                ip: client_ip.clone(),
+            },
+        )
+        .await?;
+
+        // 上传通知（fire-and-forget）
+        {
+            let st = state.clone();
+            let (id, fn_, fmt, size, url, name, mtype, ip) = (
+                record.id.clone(),
+                record.filename.clone(),
+                record.format.clone(),
+                record.size,
+                response["fullUrl"].as_str().unwrap_or("").to_string(),
+                owner.user.username.clone(),
+                record.media_type.clone(),
+                client_ip.clone(),
+            );
+            tokio::spawn(async move {
+                crate::notify::send_upload_notification(&st, &id, &fn_, &fmt, size, &url, &name, &mtype, &ip);
+            });
+        }
+
+        Ok(json!({ "success": true, "message": "上传成功", "data": response }))
+    }
+    .await;
+
+    match result {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            if e.status >= 400 && e.status < 500 {
+                Err(e)
+            } else {
+                crate::log_error!("[Upload] 私有上传失败: {}", e);
+                Err(ApiError::internal("上传失败，请稍后重试"))
+            }
+        }
+    }
+}
+
+pub async fn upload_public(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/upload/public"), Some(addr));
+    if !state.acquire_upload_slot("public") {
+        let err = ApiError::rate_limited("正在处理其他媒体，请稍后重试");
+        return crate::error::render_error(&err, &req.url);
+    }
+    let result = upload_public_inner(&state, &headers, &req, body).await;
+    state.release_upload_slot("public");
+    respond(result, &req.url)
+}
+
+async fn upload_public_inner(state: &Arc<AppState>, headers: &HeaderMap, req: &crate::routes::Req, body: Body) -> Api {
+    let client_ip = req.ip.clone();
+    let mut concurrency_acquired = false;
+    let result: Api = async {
+        // assertAnonymousUploadAllowed：黑名单 → 开关门禁
+        if state.db.is_blacklisted(&crate::routes::blacklist::normalize_blacklist_ip(&client_ip)) {
+            return Err(ApiError::forbidden("您的 IP 已被禁止上传"));
+        }
+        let policy = policy::get_upload_policy(&state.db);
+        if !policy["allowAnonymousUpload"].as_bool().unwrap_or(false) {
+            return Err(ApiError::forbidden("当前未开放匿名公开上传"));
+        }
+        let upload_config = policy::processing_to_flat(&policy["processing"]);
+
+        let rl = state.check_rate_limit("public", &client_ip, policy::policy_limit_number(&policy, "anonymousPerMin"));
+        if !rl.allowed {
+            return Err(ApiError::rate_limited(format!(
+                "请求过于频繁，请 {} 秒后重试",
+                rl.retry_after.unwrap_or(60)
+            )));
+        }
+
+        if !policy["allowConcurrent"].as_bool().unwrap_or(false) {
+            if !state.check_public_concurrency(&client_ip) {
+                return Err(ApiError::rate_limited("请等待上一项媒体上传完成"));
+            }
+            state.mark_upload_start("public", &client_ip);
+            concurrency_acquired = true;
+        }
+
+        let form = crate::multipart::parse_form_data(body, headers, policy["sizeLimits"]["anonymous"].as_i64().unwrap_or(0) as usize).await?;
+        let file = form.file;
+
+        let validated = media_service::validate_media_by_config(
+            state,
+            &file.original_filename,
+            &file.mimetype,
+            &file.buffer,
+            "anonymous",
+            &policy,
+            policy["allowAnonymousUpload"].as_bool().unwrap_or(false),
+        )?;
+        let _ = validated;
+
+        let site_url = media_service::resolve_site_url(state, headers);
+        let (record, response) = media_service::create_media_record(
+            state,
+            &site_url,
+            CreateMediaParams {
+                original_filename: &file.original_filename,
+                mimetype: &file.mimetype,
+                buffer: &file.buffer,
+                owner_id: None,
+                owner_name: "匿名用户".to_string(),
+                owner_role: "anonymous".to_string(),
+                uploaded_by_type: "public",
+                visibility: "public".to_string(),
+                upload_config,
+                enable_moderation: policy["contentSafety"]["enabled"].as_bool().unwrap_or(false),
+                source_url: String::new(),
+                api_key_id: None,
+                ip: client_ip.clone(),
+            },
+        )
+        .await?;
+
+        {
+            let st = state.clone();
+            let (id, fn_, fmt, size, url, mtype, ip) = (
+                record.id.clone(),
+                record.filename.clone(),
+                record.format.clone(),
+                record.size,
+                response["fullUrl"].as_str().unwrap_or("").to_string(),
+                record.media_type.clone(),
+                client_ip.clone(),
+            );
+            tokio::spawn(async move {
+                crate::notify::send_upload_notification(&st, &id, &fn_, &fmt, size, &url, "匿名用户", &mtype, &ip);
+            });
+        }
+
+        Ok(json!({ "success": true, "message": "上传成功", "data": response }))
+    }
+    .await;
+
+    if concurrency_acquired {
+        state.mark_upload_end("public", &client_ip);
+    }
+
+    match result {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            if e.status >= 400 && e.status < 500 {
+                Err(e)
+            } else {
+                crate::log_error!("[Upload] 公共上传失败: {}", e);
+                Err(ApiError::internal("上传失败，请稍后重试"))
+            }
+        }
+    }
+}

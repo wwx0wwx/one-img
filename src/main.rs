@@ -10,10 +10,16 @@ mod config;
 mod db;
 mod error;
 mod formats;
+mod imageproc;
+mod media_service;
 mod models;
+mod moderation;
+mod multipart;
+mod netguard;
 mod notify;
 mod policy;
 mod routes;
+mod sniff;
 mod state;
 mod utils;
 

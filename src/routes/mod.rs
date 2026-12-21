@@ -4,6 +4,9 @@ pub mod admin;
 pub mod apikeys;
 pub mod auth;
 pub mod blacklist;
+pub mod i;
+pub mod media;
+pub mod upload;
 pub mod users;
 
 use axum::body::Body;
@@ -66,6 +69,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/apikeys/{id}", put(apikeys::update).delete(apikeys::delete))
         .route("/api/blacklist", get(blacklist::list).post(blacklist::create))
         .route("/api/blacklist/{id}", axum::routing::delete(blacklist::delete))
+        .route("/api/upload/private", post(upload::upload_private))
+        .route("/api/upload/public", post(upload::upload_public))
+        .route("/api/media/config", get(media::get_config).put(media::put_config))
+        .route("/api/media/play", post(media::play))
+        .route("/i/{*path}", get(i::serve_media).head(i::serve_media))
         .fallback(fallback)
         .with_state(state)
 }
