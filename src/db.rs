@@ -11,6 +11,19 @@ use serde_json::Value;
 use crate::models::{ApiKey, BlacklistRecord, Media, ModerationTask, PurgeItem, User};
 use crate::utils::{iso_now, uuid_v4};
 
+pub struct MediaStatsAgg {
+    pub total_size: i64,
+    pub deleted_size: i64,
+    pub deleted_media: i64,
+    pub total_images: i64,
+    pub public_images: i64,
+    pub private_images: i64,
+    pub image_count: i64,
+    pub video_count: i64,
+    pub moderated: i64,
+    pub nsfw: i64,
+}
+
 pub struct Db {
     pub users: Mutex<Connection>,
     pub media: Mutex<Connection>,
@@ -105,12 +118,48 @@ impl Db {
                 CREATE INDEX IF NOT EXISTS idx_media_visibility ON media(visibility);
                 CREATE INDEX IF NOT EXISTS idx_media_mediaType ON media(mediaType);
                 CREATE INDEX IF NOT EXISTS idx_media_moderationStatus ON media(moderationStatus);
-                CREATE INDEX IF NOT EXISTS idx_media_isNsfw ON media(isNsfw);",
+                CREATE INDEX IF NOT EXISTS idx_media_isNsfw ON media(isNsfw);
+                CREATE INDEX IF NOT EXISTS ix_media_active_order
+                    ON media(isDeleted, uploadedAt DESC, _id DESC, isNsfw)
+                    WHERE isDeleted = 0 AND isNsfw != 1;
+                CREATE INDEX IF NOT EXISTS ix_media_guest_visible
+                    ON media(isDeleted, uploadedAt DESC, _id DESC, isNsfw, visibility, moderationStatus)
+                    WHERE isDeleted = 0 AND isNsfw != 1
+                      AND visibility != 'private'
+                      AND moderationStatus NOT IN ('pending','failed');",
             )
             .expect("初始化 media 表失败");
+        // 若 sqlite_stat1 尚未包含访客可见部分索引统计，执行一次 ANALYZE 以启用无临时排序的索引扫描
+        let has_stat: bool = media
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+            && media
+                .query_row(
+                    "SELECT 1 FROM sqlite_stat1 WHERE idx = 'ix_media_guest_visible' LIMIT 1",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .is_some();
+        if !has_stat {
+            let _ = media.execute("ANALYZE media", []);
+        }
+        drop(media);
 
-        self.users.lock().unwrap().execute_batch(
-            "CREATE TABLE IF NOT EXISTS users (
+        self.users
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS users (
                 _id TEXT PRIMARY KEY,
                 username TEXT NOT NULL,
                 password TEXT NOT NULL,
@@ -122,11 +171,15 @@ impl Db {
                 updatedAt TEXT NOT NULL,
                 lastLoginAt TEXT
             );
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username);"
-        ).expect("初始化 users 表失败");
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username);",
+            )
+            .expect("初始化 users 表失败");
 
-        self.apikeys.lock().unwrap().execute_batch(
-            "CREATE TABLE IF NOT EXISTS apikeys (
+        self.apikeys
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS apikeys (
                 _id TEXT PRIMARY KEY,
                 key TEXT NOT NULL,
                 keyPrefix TEXT,
@@ -139,22 +192,30 @@ impl Db {
                 updatedAt TEXT NOT NULL
             );
             CREATE UNIQUE INDEX IF NOT EXISTS idx_apikeys_key ON apikeys(key);
-            CREATE INDEX IF NOT EXISTS idx_apikeys_ownerUserId ON apikeys(ownerUserId);"
-        ).expect("初始化 apikeys 表失败");
+            CREATE INDEX IF NOT EXISTS idx_apikeys_ownerUserId ON apikeys(ownerUserId);",
+            )
+            .expect("初始化 apikeys 表失败");
 
-        self.settings.lock().unwrap().execute_batch(
-            "CREATE TABLE IF NOT EXISTS settings (
+        self.settings
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS settings (
                 _id TEXT PRIMARY KEY,
                 key TEXT NOT NULL,
                 value TEXT NOT NULL,
                 createdAt TEXT NOT NULL,
                 updatedAt TEXT NOT NULL
             );
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_settings_key ON settings(key);"
-        ).expect("初始化 settings 表失败");
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_settings_key ON settings(key);",
+            )
+            .expect("初始化 settings 表失败");
 
-        self.moderation_tasks.lock().unwrap().execute_batch(
-            "CREATE TABLE IF NOT EXISTS moderation_tasks (
+        self.moderation_tasks
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS moderation_tasks (
                 _id TEXT PRIMARY KEY,
                 imageId TEXT NOT NULL,
                 imageUuid TEXT NOT NULL,
@@ -170,19 +231,24 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS idx_tasks_imageId ON moderation_tasks(imageId);
             CREATE INDEX IF NOT EXISTS idx_tasks_status ON moderation_tasks(status);
-            CREATE INDEX IF NOT EXISTS idx_tasks_createdAt ON moderation_tasks(createdAt);"
-        ).expect("初始化 moderation_tasks 表失败");
+            CREATE INDEX IF NOT EXISTS idx_tasks_createdAt ON moderation_tasks(createdAt);",
+            )
+            .expect("初始化 moderation_tasks 表失败");
 
-        self.ip_blacklist.lock().unwrap().execute_batch(
-            "CREATE TABLE IF NOT EXISTS ip_blacklist (
+        self.ip_blacklist
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS ip_blacklist (
                 _id TEXT PRIMARY KEY,
                 ip TEXT NOT NULL,
                 reason TEXT NOT NULL DEFAULT '',
                 createdAt TEXT NOT NULL
             );
             CREATE UNIQUE INDEX IF NOT EXISTS idx_blacklist_ip ON ip_blacklist(ip);
-            CREATE INDEX IF NOT EXISTS idx_blacklist_createdAt ON ip_blacklist(createdAt);"
-        ).expect("初始化 ip_blacklist 表失败");
+            CREATE INDEX IF NOT EXISTS idx_blacklist_createdAt ON ip_blacklist(createdAt);",
+            )
+            .expect("初始化 ip_blacklist 表失败");
 
         crate::log_info!("[Database] 数据库索引已创建");
     }
@@ -195,50 +261,156 @@ impl Db {
         self.media_generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub fn vacuum_all(&self) {
-        let _ = self.users.lock().unwrap().execute("VACUUM", []);
-        let _ = self.media.lock().unwrap().execute("VACUUM", []);
-        let _ = self.apikeys.lock().unwrap().execute("VACUUM", []);
-        let _ = self.settings.lock().unwrap().execute("VACUUM", []);
-        let _ = self.moderation_tasks.lock().unwrap().execute("VACUUM", []);
-        let _ = self.ip_blacklist.lock().unwrap().execute("VACUUM", []);
+    /// 每日维护：按空闲页比例决定是否 VACUUM，并更新统计信息与 WAL 检查点。
+    pub fn maintain_databases(&self) -> Result<(), String> {
+        let dbs: [(&str, &Mutex<Connection>); 6] = [
+            ("users.db", &self.users),
+            ("media.db", &self.media),
+            ("apikeys.db", &self.apikeys),
+            ("settings.db", &self.settings),
+            ("moderation_tasks.db", &self.moderation_tasks),
+            ("ip_blacklist.db", &self.ip_blacklist),
+        ];
+        let mut errors = Vec::new();
+        for (name, mutex) in dbs {
+            let conn = mutex.lock().unwrap();
+            let page_count: i64 = conn
+                .query_row("PRAGMA page_count", [], |r| r.get(0))
+                .unwrap_or(0);
+            let freelist_count: i64 = conn
+                .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+                .unwrap_or(0);
+            let should_vacuum =
+                freelist_count >= 16 || (page_count > 0 && freelist_count * 10 >= page_count);
+            if should_vacuum {
+                let started = std::time::Instant::now();
+                match conn.execute("VACUUM", []) {
+                    Ok(_) => {
+                        crate::log_info!(
+                            "[Database] {} VACUUM 完成（释放 {} 空闲页 / 共 {} 页，耗时 {}ms）",
+                            name,
+                            freelist_count,
+                            page_count,
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    Err(e) => {
+                        crate::log_error!("[Database] {} VACUUM 失败: {}", name, e);
+                        errors.push(format!("{} VACUUM 失败: {}", name, e));
+                    }
+                }
+            }
+            if let Err(e) = conn.execute("ANALYZE", []) {
+                crate::log_warn!("[Database] {} ANALYZE 失败: {}", name, e);
+            }
+            let _ = conn.execute_batch("PRAGMA optimize;");
+            match conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            }) {
+                Ok((busy, log, ckpt)) if busy != 0 => {
+                    crate::log_warn!(
+                        "[Database] {} 维护检查点未完全完成 (busy={}, log={}, checkpointed={})",
+                        name,
+                        busy,
+                        log,
+                        ckpt
+                    );
+                }
+                Err(e) => {
+                    crate::log_error!("[Database] {} 维护检查点失败: {}", name, e);
+                    errors.push(format!("{} checkpoint 失败: {}", name, e));
+                }
+                _ => {}
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
 
-    /// SIGTERM 路径：WAL 回写主库文件（TRUNCATE），保证停机后 *.db 可独立备份。
+    /// 停机路径：WAL 回写主库文件（TRUNCATE），使用 query_row 读取结果并记录状态。
     pub fn checkpoint_all(&self) {
-        for conn in [
-            &self.users,
-            &self.media,
-            &self.apikeys,
-            &self.settings,
-            &self.moderation_tasks,
-            &self.ip_blacklist,
-        ] {
-            let _ = conn.lock().unwrap().execute("PRAGMA wal_checkpoint(TRUNCATE)", []);
+        let dbs: [(&str, &Mutex<Connection>); 6] = [
+            ("users.db", &self.users),
+            ("media.db", &self.media),
+            ("apikeys.db", &self.apikeys),
+            ("settings.db", &self.settings),
+            ("moderation_tasks.db", &self.moderation_tasks),
+            ("ip_blacklist.db", &self.ip_blacklist),
+        ];
+        for (name, mutex) in dbs {
+            let conn = mutex.lock().unwrap();
+            match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            }) {
+                Ok((busy, log, ckpt)) => {
+                    if busy != 0 || log != ckpt {
+                        crate::log_warn!(
+                            "[Database] {} wal_checkpoint(TRUNCATE) 未完全完成 (busy={}, log={}, checkpointed={})",
+                            name, busy, log, ckpt
+                        );
+                    }
+                }
+                Err(e) => {
+                    crate::log_error!("[Database] {} wal_checkpoint(TRUNCATE) 失败: {}", name, e);
+                }
+            }
         }
     }
 
     // ============ settings KV ============
 
-    pub fn get_setting(&self, key: &str) -> Option<Value> {
+    pub fn try_get_setting(&self, key: &str) -> rusqlite::Result<Option<Value>> {
         let conn = self.settings.lock().unwrap();
-        conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |row| {
-            row.get::<_, String>(0)
-        })
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        match raw {
+            None => Ok(None),
+            Some(s) => serde_json::from_str(&s)
+                .map(Some)
+                .map_err(|_| rusqlite::Error::InvalidQuery),
+        }
     }
 
-    /// 返回 (value, created_at)（bootstrap 需要 createdAt 复用）
-    pub fn get_setting_doc(&self, key: &str) -> Option<(Value, String)> {
+    pub fn get_setting(&self, key: &str) -> Option<Value> {
+        self.try_get_setting(key).ok().flatten()
+    }
+
+    /// 返回 (value, created_at)（bootstrap 与 uploadPolicy 乐观并发需要）
+    pub fn try_get_setting_doc(&self, key: &str) -> rusqlite::Result<Option<(Value, String)>> {
         let conn = self.settings.lock().unwrap();
-        conn.query_row(
-            "SELECT value, createdAt FROM settings WHERE key = ?1",
-            params![key],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )
-        .ok()
-        .and_then(|(s, c)| serde_json::from_str(&s).ok().map(|v| (v, c)))
+        let raw: Option<(String, String)> = conn
+            .query_row(
+                "SELECT value, createdAt FROM settings WHERE key = ?1",
+                params![key],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        match raw {
+            None => Ok(None),
+            Some((s, c)) => serde_json::from_str(&s)
+                .map(|v| Some((v, c)))
+                .map_err(|_| rusqlite::Error::InvalidQuery),
+        }
+    }
+
+    pub fn get_setting_doc(&self, key: &str) -> Option<(Value, String)> {
+        self.try_get_setting_doc(key).ok().flatten()
     }
 
     pub fn insert_setting(&self, key: &str, value: &Value) -> rusqlite::Result<()> {
@@ -305,18 +477,26 @@ impl Db {
 
     pub fn find_user_by_username(&self, username: &str) -> Option<User> {
         let conn = self.users.lock().unwrap();
-        conn.query_row("SELECT * FROM users WHERE username = ?1", params![username], Self::row_to_user)
-            .optional()
-            .ok()
-            .flatten()
+        conn.query_row(
+            "SELECT * FROM users WHERE username = ?1",
+            params![username],
+            Self::row_to_user,
+        )
+        .optional()
+        .ok()
+        .flatten()
     }
 
     pub fn find_user_by_id(&self, id: &str) -> Option<User> {
         let conn = self.users.lock().unwrap();
-        conn.query_row("SELECT * FROM users WHERE _id = ?1", params![id], Self::row_to_user)
-            .optional()
-            .ok()
-            .flatten()
+        conn.query_row(
+            "SELECT * FROM users WHERE _id = ?1",
+            params![id],
+            Self::row_to_user,
+        )
+        .optional()
+        .ok()
+        .flatten()
     }
 
     /// status != 'disabled' 的用户
@@ -367,9 +547,17 @@ impl Db {
         .unwrap_or(0)
     }
 
-    pub fn update_user_set(&self, id: &str, username: Option<&str>, password: Option<&str>,
-        role: Option<&str>, status: Option<&str>, require_password_change: Option<bool>,
-        token_version: Option<i64>, last_login_at: Option<&str>) -> rusqlite::Result<()> {
+    pub fn update_user_set(
+        &self,
+        id: &str,
+        username: Option<&str>,
+        password: Option<&str>,
+        role: Option<&str>,
+        status: Option<&str>,
+        require_password_change: Option<bool>,
+        token_version: Option<i64>,
+        last_login_at: Option<&str>,
+    ) -> rusqlite::Result<()> {
         let now = iso_now();
         let conn = self.users.lock().unwrap();
         conn.execute(
@@ -384,14 +572,22 @@ impl Db {
                 lastLoginAt = CASE WHEN ?15 = 1 THEN ?16 ELSE lastLoginAt END
              WHERE _id = ?1",
             params![
-                id, now,
-                username.is_some() as i64, username.unwrap_or(""),
-                password.is_some() as i64, password.unwrap_or(""),
-                role.is_some() as i64, role.unwrap_or(""),
-                status.is_some() as i64, status.unwrap_or(""),
-                require_password_change.is_some() as i64, require_password_change.unwrap_or(false) as i64,
-                token_version.is_some() as i64, token_version.unwrap_or(1),
-                last_login_at.is_some() as i64, last_login_at.unwrap_or(""),
+                id,
+                now,
+                username.is_some() as i64,
+                username.unwrap_or(""),
+                password.is_some() as i64,
+                password.unwrap_or(""),
+                role.is_some() as i64,
+                role.unwrap_or(""),
+                status.is_some() as i64,
+                status.unwrap_or(""),
+                require_password_change.is_some() as i64,
+                require_password_change.unwrap_or(false) as i64,
+                token_version.is_some() as i64,
+                token_version.unwrap_or(1),
+                last_login_at.is_some() as i64,
+                last_login_at.unwrap_or(""),
             ],
         )?;
         Ok(())
@@ -470,18 +666,26 @@ impl Db {
 
     pub fn find_media_by_uuid(&self, uuid: &str) -> Option<Media> {
         let conn = self.media.lock().unwrap();
-        conn.query_row("SELECT * FROM media WHERE uuid = ?1", params![uuid], Self::row_to_media)
-            .optional()
-            .ok()
-            .flatten()
+        conn.query_row(
+            "SELECT * FROM media WHERE uuid = ?1",
+            params![uuid],
+            Self::row_to_media,
+        )
+        .optional()
+        .ok()
+        .flatten()
     }
 
     pub fn find_media_by_id(&self, id: &str) -> Option<Media> {
         let conn = self.media.lock().unwrap();
-        conn.query_row("SELECT * FROM media WHERE _id = ?1", params![id], Self::row_to_media)
-            .optional()
-            .ok()
-            .flatten()
+        conn.query_row(
+            "SELECT * FROM media WHERE _id = ?1",
+            params![id],
+            Self::row_to_media,
+        )
+        .optional()
+        .ok()
+        .flatten()
     }
 
     pub fn find_media_by_ids_not_deleted(&self, ids: &[String]) -> Vec<Media> {
@@ -491,7 +695,9 @@ impl Db {
         let conn = self.media.lock().unwrap();
         let mut placeholders = Vec::new();
         for (i, _) in ids.iter().enumerate() {
-            if i > 0 { placeholders.push(','); }
+            if i > 0 {
+                placeholders.push(',');
+            }
             placeholders.push('?');
         }
         let sql = format!(
@@ -502,7 +708,8 @@ impl Db {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let params_vec: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let params_vec: Vec<&dyn rusqlite::ToSql> =
+            ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
         let rows = stmt.query_map(params_vec.as_slice(), Self::row_to_media);
         match rows {
             Ok(iter) => iter.filter_map(|r| r.ok()).collect(),
@@ -510,15 +717,26 @@ impl Db {
         }
     }
 
-    /// 条件更新受影响行数（供乐观并发）
-    pub fn execute_media(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> i64 {
+    /// 条件更新受影响行数（区分 SQL 错误与 0 行未命中）
+    pub fn try_execute_media(
+        &self,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> rusqlite::Result<i64> {
         let conn = self.media.lock().unwrap();
-        match conn.execute(sql, params) {
-            Ok(n) => {
-                self.bump_generation();
-                n as i64
+        let n = conn.execute(sql, params)?;
+        self.bump_generation();
+        Ok(n as i64)
+    }
+
+    /// 条件更新受影响行数（后台容错调用，失败时记录日志）
+    pub fn execute_media(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> i64 {
+        match self.try_execute_media(sql, params) {
+            Ok(n) => n,
+            Err(e) => {
+                crate::log_error!("[Database] media 写入失败: {}", e);
+                0
             }
-            Err(_) => 0,
         }
     }
 
@@ -527,12 +745,18 @@ impl Db {
         let conn = self.media.lock().unwrap();
         let mut stmt = match conn.prepare(sql) {
             Ok(s) => s,
-            Err(_) => return Vec::new(),
+            Err(e) => {
+                crate::log_error!("[Database] media 查询准备失败: {}", e);
+                return Vec::new();
+            }
         };
         let rows = stmt.query_map(params, Self::row_to_media);
         match rows {
             Ok(iter) => iter.filter_map(|r| r.ok()).collect(),
-            Err(_) => Vec::new(),
+            Err(e) => {
+                crate::log_error!("[Database] media 查询失败: {}", e);
+                Vec::new()
+            }
         }
     }
 
@@ -546,14 +770,45 @@ impl Db {
         stmt.query_row(params, |r| r.get::<_, i64>(0)).unwrap_or(0)
     }
 
-    pub fn media_scalar_i64(&self, select_sql: &str, params: &[&dyn rusqlite::ToSql]) -> i64 {
+    pub fn try_count_deleted(&self) -> rusqlite::Result<i64> {
         let conn = self.media.lock().unwrap();
-        let sql = format!("SELECT COALESCE({} , 0) FROM media", select_sql);
-        let mut stmt = match conn.prepare(&sql) {
-            Ok(s) => s,
-            Err(_) => return 0,
-        };
-        stmt.query_row(params, |r| r.get::<_, i64>(0)).unwrap_or(0)
+        conn.query_row("SELECT COUNT(*) FROM media WHERE isDeleted = 1", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    }
+
+    /// 单次聚合查询全部媒体统计（替代 8 次全表扫描，同时修复 deletedSize 缺少 SUM 的问题）。
+    pub fn try_media_stats_agg(&self) -> rusqlite::Result<MediaStatsAgg> {
+        let conn = self.media.lock().unwrap();
+        conn.query_row(
+            "SELECT
+                COALESCE(SUM(size), 0),
+                COALESCE(SUM(CASE WHEN isDeleted = 1 THEN size ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN isDeleted = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN isDeleted = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN isDeleted = 0 AND visibility = 'public' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN isDeleted = 0 AND visibility = 'private' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN isDeleted = 0 AND mediaType != 'video' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN isDeleted = 0 AND mediaType = 'video' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN moderationStatus = 'completed' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN isNsfw = 1 THEN 1 ELSE 0 END), 0)
+             FROM media",
+            [],
+            |r| {
+                Ok(MediaStatsAgg {
+                    total_size: r.get(0)?,
+                    deleted_size: r.get(1)?,
+                    deleted_media: r.get(2)?,
+                    total_images: r.get(3)?,
+                    public_images: r.get(4)?,
+                    private_images: r.get(5)?,
+                    image_count: r.get(6)?,
+                    video_count: r.get(7)?,
+                    moderated: r.get(8)?,
+                    nsfw: r.get(9)?,
+                })
+            },
+        )
     }
 
     pub fn find_purge_items(&self, kind: &str) -> Vec<Media> {
@@ -563,27 +818,6 @@ impl Db {
             "SELECT * FROM media WHERE isNsfw = 1 ORDER BY _id ASC"
         };
         self.query_media(sql, &[])
-    }
-
-    /// removeMediaVersion 条件删除：match = {query..., _id, filename, updatedAt?}
-    pub fn remove_media_version(&self, item: &Media, query_deleted: bool, query_deleted_at: Option<&str>) -> bool {
-        let n = {
-            let conn = self.media.lock().unwrap();
-            let result = conn.execute(
-                "DELETE FROM media WHERE _id = ?1 AND filename = ?2 AND updatedAt = ?3 AND isDeleted = ?4 AND deletedAt IS ?5",
-                params![item.id, item.filename, item.updated_at, query_deleted as i64, query_deleted_at],
-            );
-            match result {
-                Ok(n) => n as i64,
-                Err(_) => 0,
-            }
-        };
-        if n > 0 {
-            self.bump_generation();
-            true
-        } else {
-            false
-        }
     }
 
     /// 回插（文件删除失败时恢复记录）
@@ -603,10 +837,6 @@ impl Db {
             "SELECT * FROM media WHERE isDeleted = 1 AND deletedAt < ?1 ORDER BY _id ASC",
             &[&cutoff],
         )
-    }
-
-    pub fn count_deleted(&self) -> i64 {
-        self.count_media_where("isDeleted = 1", &[])
     }
 
     // ============ apikeys ============
@@ -641,10 +871,14 @@ impl Db {
 
     pub fn find_apikey_by_id(&self, id: &str) -> Option<ApiKey> {
         let conn = self.apikeys.lock().unwrap();
-        conn.query_row("SELECT * FROM apikeys WHERE _id = ?1", params![id], Self::row_to_apikey)
-            .optional()
-            .ok()
-            .flatten()
+        conn.query_row(
+            "SELECT * FROM apikeys WHERE _id = ?1",
+            params![id],
+            Self::row_to_apikey,
+        )
+        .optional()
+        .ok()
+        .flatten()
     }
 
     pub fn find_apikey_by_hash_enabled(&self, hash: &str) -> Option<ApiKey> {
@@ -661,10 +895,14 @@ impl Db {
 
     pub fn find_default_apikey(&self) -> Option<ApiKey> {
         let conn = self.apikeys.lock().unwrap();
-        conn.query_row("SELECT * FROM apikeys WHERE isDefault = 1 LIMIT 1", [], Self::row_to_apikey)
-            .optional()
-            .ok()
-            .flatten()
+        conn.query_row(
+            "SELECT * FROM apikeys WHERE isDefault = 1 LIMIT 1",
+            [],
+            Self::row_to_apikey,
+        )
+        .optional()
+        .ok()
+        .flatten()
     }
 
     pub fn list_apikeys(&self) -> Vec<ApiKey> {
@@ -680,9 +918,16 @@ impl Db {
         }
     }
 
-    pub fn update_apikey_set(&self, id: &str, name: Option<&str>, key: Option<&str>,
-        key_prefix: Option<&str>, enabled: Option<bool>, owner_user_id: Option<Option<&str>>,
-        owner_username: Option<Option<&str>>) -> rusqlite::Result<()> {
+    pub fn update_apikey_set(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        key: Option<&str>,
+        key_prefix: Option<&str>,
+        enabled: Option<bool>,
+        owner_user_id: Option<Option<&str>>,
+        owner_username: Option<Option<&str>>,
+    ) -> rusqlite::Result<()> {
         use rusqlite::types::Value as SqlValue;
         let now = iso_now();
         // Some(None) 解绑 → SQL NULL；None → 保持不变（CASE 守卫为 0）
@@ -708,13 +953,20 @@ impl Db {
                 ownerUsername = CASE WHEN ?13 = 1 THEN ?14 ELSE ownerUsername END
              WHERE _id = ?1",
             params![
-                id, now,
-                name.is_some() as i64, name.unwrap_or(""),
-                key.is_some() as i64, key.unwrap_or(""),
-                key_prefix.is_some() as i64, key_prefix.unwrap_or(""),
-                enabled.is_some() as i64, enabled.unwrap_or(false) as i64,
-                owner_user_id.is_some() as i64, owner_val,
-                owner_username.is_some() as i64, owner_name_val,
+                id,
+                now,
+                name.is_some() as i64,
+                name.unwrap_or(""),
+                key.is_some() as i64,
+                key.unwrap_or(""),
+                key_prefix.is_some() as i64,
+                key_prefix.unwrap_or(""),
+                enabled.is_some() as i64,
+                enabled.unwrap_or(false) as i64,
+                owner_user_id.is_some() as i64,
+                owner_val,
+                owner_username.is_some() as i64,
+                owner_name_val,
             ],
         )?;
         Ok(())
@@ -747,7 +999,9 @@ impl Db {
             status: row.get("status")?,
             claim_token: row.get("claimToken")?,
             retry_count: row.get("retryCount")?,
-            result: row.get::<_, Option<String>>("result")?.and_then(|s| serde_json::from_str(&s).ok()),
+            result: row
+                .get::<_, Option<String>>("result")?
+                .and_then(|s| serde_json::from_str(&s).ok()),
             error: row.get("error")?,
             created_at: row.get("createdAt")?,
             updated_at: row.get("updatedAt")?,
@@ -769,9 +1023,23 @@ impl Db {
         Ok(())
     }
 
-    pub fn execute_tasks(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> i64 {
+    pub fn try_execute_tasks(
+        &self,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> rusqlite::Result<i64> {
         let conn = self.moderation_tasks.lock().unwrap();
-        conn.execute(sql, params).map(|n| n as i64).unwrap_or(0)
+        Ok(conn.execute(sql, params)? as i64)
+    }
+
+    pub fn execute_tasks(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> i64 {
+        match self.try_execute_tasks(sql, params) {
+            Ok(n) => n,
+            Err(e) => {
+                crate::log_error!("[Database] moderation_tasks 写入失败: {}", e);
+                0
+            }
+        }
     }
 
     pub fn query_tasks(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Vec<ModerationTask> {
@@ -828,19 +1096,27 @@ impl Db {
 
     pub fn is_blacklisted(&self, ip: &str) -> bool {
         let conn = self.ip_blacklist.lock().unwrap();
-        conn.query_row("SELECT 1 FROM ip_blacklist WHERE ip = ?1", params![ip], |_| Ok(()))
-            .optional()
-            .ok()
-            .flatten()
-            .is_some()
+        conn.query_row(
+            "SELECT 1 FROM ip_blacklist WHERE ip = ?1",
+            params![ip],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
     }
 
     pub fn find_blacklist_by_ip(&self, ip: &str) -> Option<BlacklistRecord> {
         let conn = self.ip_blacklist.lock().unwrap();
-        conn.query_row("SELECT * FROM ip_blacklist WHERE ip = ?1", params![ip], Self::row_to_blacklist)
-            .optional()
-            .ok()
-            .flatten()
+        conn.query_row(
+            "SELECT * FROM ip_blacklist WHERE ip = ?1",
+            params![ip],
+            Self::row_to_blacklist,
+        )
+        .optional()
+        .ok()
+        .flatten()
     }
 
     pub fn insert_blacklist(&self, record: &BlacklistRecord) -> rusqlite::Result<()> {
@@ -852,27 +1128,31 @@ impl Db {
         Ok(())
     }
 
-    pub fn delete_blacklist_by_id(&self, id: &str) -> Option<BlacklistRecord> {
+    pub fn delete_blacklist_by_id(&self, id: &str) -> rusqlite::Result<Option<BlacklistRecord>> {
         let conn = self.ip_blacklist.lock().unwrap();
         let record = conn
-            .query_row("SELECT * FROM ip_blacklist WHERE _id = ?1", params![id], Self::row_to_blacklist)
-            .optional()
-            .ok()
-            .flatten();
+            .query_row(
+                "SELECT * FROM ip_blacklist WHERE _id = ?1",
+                params![id],
+                Self::row_to_blacklist,
+            )
+            .optional()?;
         if record.is_some() {
-            let _ = conn.execute("DELETE FROM ip_blacklist WHERE _id = ?1", params![id]);
+            conn.execute("DELETE FROM ip_blacklist WHERE _id = ?1", params![id])?;
         }
-        record
+        Ok(record)
     }
 
     pub fn blacklist_page(&self, page: i64, limit: i64) -> (i64, Vec<BlacklistRecord>) {
         let conn = self.ip_blacklist.lock().unwrap();
         let total = conn
-            .query_row("SELECT COUNT(*) FROM ip_blacklist", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT COUNT(*) FROM ip_blacklist", [], |r| {
+                r.get::<_, i64>(0)
+            })
             .unwrap_or(0);
-        let mut stmt = match conn.prepare(
-            "SELECT * FROM ip_blacklist ORDER BY createdAt DESC LIMIT ?1 OFFSET ?2",
-        ) {
+        let mut stmt = match conn
+            .prepare("SELECT * FROM ip_blacklist ORDER BY createdAt DESC LIMIT ?1 OFFSET ?2")
+        {
             Ok(s) => s,
             Err(_) => return (total, Vec::new()),
         };
@@ -892,7 +1172,11 @@ impl Db {
             .iter()
             .map(|m| PurgeItem {
                 id: m.id.clone(),
-                updated_at: if m.updated_at.is_empty() { None } else { Some(m.updated_at.clone()) },
+                updated_at: if m.updated_at.is_empty() {
+                    None
+                } else {
+                    Some(m.updated_at.clone())
+                },
                 deleted_at: m.deleted_at.clone(),
                 filename: m.filename.clone(),
                 size: m.size,

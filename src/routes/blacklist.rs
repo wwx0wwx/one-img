@@ -29,7 +29,12 @@ pub fn normalize_blacklist_ip(ip_raw: &str) -> String {
     if is_ipv6(&trimmed) {
         // JS: new URL(`http://[${ip}]/`).hostname —— 规范化小写与压缩形式
         if let Ok(url) = url::Url::parse(&format!("http://[{}]/", trimmed)) {
-            return url.host_str().unwrap_or(&trimmed).trim_start_matches('[').trim_end_matches(']').to_string();
+            return url
+                .host_str()
+                .unwrap_or(&trimmed)
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
         }
         return trimmed;
     }
@@ -124,7 +129,12 @@ pub async fn list(
     Query(query): Query<Value>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/blacklist"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/blacklist"),
+        Some(addr),
+    );
     let result = (|| async {
         crate::auth::require_admin(&state, &headers, "/api/blacklist")?;
         let page = parse_page(&query, "page");
@@ -167,7 +177,9 @@ pub fn js_parse_int(s: &str) -> Option<i64> {
     if let Some(&c) = chars.peek() {
         if c == '+' || c == '-' {
             chars.next();
-            if c == '-' { sign = -1; }
+            if c == '-' {
+                sign = -1;
+            }
         }
     }
     let digits: String = chars.take_while(|c| c.is_ascii_digit()).collect();
@@ -183,14 +195,22 @@ pub async fn create(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/blacklist"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/blacklist"),
+        Some(addr),
+    );
     let result = create_inner(&state, &headers, body).await;
     respond(result, &req.url)
 }
 
 async fn create_inner(state: &Arc<AppState>, headers: &HeaderMap, body: axum::body::Body) -> Api {
     crate::auth::require_admin(state, headers, "/api/blacklist")?;
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
     if body.is_null() || !body.is_object() || body.is_array() {
         return Err(ApiError::bad_request("请求体格式错误"));
@@ -223,10 +243,21 @@ async fn create_inner(state: &Arc<AppState>, headers: &HeaderMap, body: axum::bo
     let record = BlacklistRecord {
         id: uuid_v4(),
         ip: ip.clone(),
-        reason: if reason.is_empty() { "手动添加".to_string() } else { reason },
+        reason: if reason.is_empty() {
+            "手动添加".to_string()
+        } else {
+            reason
+        },
         created_at: crate::utils::iso_now(),
     };
-    state.db.insert_blacklist(&record)?;
+    state.db.insert_blacklist(&record).map_err(|e| {
+        if let rusqlite::Error::SqliteFailure(err, _) = &e {
+            if err.code == rusqlite::ErrorCode::ConstraintViolation {
+                return ApiError::bad_request("IP 已在黑名单中");
+            }
+        }
+        ApiError::from(e)
+    })?;
     crate::log_info!("[IPBlacklist] IP {} 已加入黑名单: {}", ip, record.reason);
 
     Ok(json!({
@@ -244,12 +275,17 @@ pub async fn delete(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/blacklist/:id"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/blacklist/:id"),
+        Some(addr),
+    );
     let result = (|| async {
         crate::auth::require_admin(&state, &headers, "/api/blacklist/:id")?;
         let record = state
             .db
-            .delete_blacklist_by_id(&id)
+            .delete_blacklist_by_id(&id)?
             .ok_or_else(|| ApiError::not_found("记录不存在"))?;
         crate::log_info!("[IPBlacklist] IP {} 已从黑名单中移除", record.ip);
         Ok(json!({ "success": true, "message": format!("IP {} 已从黑名单中移除", record.ip) }))

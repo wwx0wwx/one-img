@@ -15,7 +15,6 @@ use crate::error::ApiError;
 use crate::media_service;
 use crate::routes::{ctx, respond, Api};
 use crate::state::AppState;
-use crate::utils::iso_now;
 
 fn announcement_default() -> Value {
     json!({ "enabled": false, "content": "", "displayType": "modal" })
@@ -31,7 +30,10 @@ fn validate_asset_url(raw: &str, label: &str) -> Result<String, ApiError> {
         return Ok(val);
     }
     static DATA_URI: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r"(?i)^data:image/(?:png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=\s]+$").unwrap()
+        regex::Regex::new(
+            r"(?i)^data:image/(?:png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=\s]+$",
+        )
+        .unwrap()
     });
     if DATA_URI.is_match(&val) {
         return Ok(val);
@@ -44,7 +46,10 @@ fn validate_asset_url(raw: &str, label: &str) -> Result<String, ApiError> {
             return Ok(val);
         }
     }
-    Err(ApiError::bad_request(format!("{} 仅支持 HTTP/HTTPS 图片链接、站内相对路径或常见图片 Data URI", label)))
+    Err(ApiError::bad_request(format!(
+        "{} 仅支持 HTTP/HTTPS 图片链接、站内相对路径或常见图片 Data URI",
+        label
+    )))
 }
 
 pub async fn get_settings(
@@ -52,11 +57,22 @@ pub async fn get_settings(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/settings"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/settings"),
+        Some(addr),
+    );
     let result: Result<Value, ApiError> = (|| async {
         crate::auth::require_admin(&state, &headers, "/api/settings")?;
-        let settings = state.db.get_setting("appSettings");
-        let deleted_count = state.db.count_deleted();
+        let settings = state
+            .db
+            .try_get_setting("appSettings")
+            .map_err(|_| ApiError::internal("获取设置失败"))?;
+        let deleted_count = state
+            .db
+            .try_count_deleted()
+            .map_err(|_| ApiError::internal("获取设置失败"))?;
         match settings {
             None => Ok(json!({
                 "success": true,
@@ -115,7 +131,12 @@ pub async fn put_settings(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/settings"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/settings"),
+        Some(addr),
+    );
     let result = put_settings_inner(&state, &headers, body).await;
     match result {
         Ok(v) => respond(Ok(v), &req.url),
@@ -132,9 +153,13 @@ async fn put_settings_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Bo
 
     let current_value = state
         .db
-        .get_setting("appSettings")
-        .unwrap_or_else(|| default_app_settings());
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        .try_get_setting("appSettings")
+        .map_err(|_| ApiError::internal("读取当前设置失败"))?
+        .unwrap_or_else(default_app_settings);
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
     if body.is_null() || !body.is_object() || body.is_array() {
         return Err(ApiError::bad_request("请求体格式错误"));
@@ -150,13 +175,23 @@ async fn put_settings_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Bo
     if has("appName") {
         let raw = body["appName"].as_str().unwrap_or("OneImg");
         let trimmed: String = raw.trim().chars().take(64).collect();
-        updated["appName"] = json!(if trimmed.is_empty() { "OneImg".to_string() } else { trimmed });
+        updated["appName"] = json!(if trimmed.is_empty() {
+            "OneImg".to_string()
+        } else {
+            trimmed
+        });
     }
     if has("appLogo") {
-        updated["appLogo"] = json!(validate_asset_url(body["appLogo"].as_str().unwrap_or(""), "Logo URL")?);
+        updated["appLogo"] = json!(validate_asset_url(
+            body["appLogo"].as_str().unwrap_or(""),
+            "Logo URL"
+        )?);
     }
     if has("backgroundUrl") {
-        updated["backgroundUrl"] = json!(validate_asset_url(body["backgroundUrl"].as_str().unwrap_or(""), "背景图片 URL")?);
+        updated["backgroundUrl"] = json!(validate_asset_url(
+            body["backgroundUrl"].as_str().unwrap_or(""),
+            "背景图片 URL"
+        )?);
     }
     if has("backgroundBlur") {
         let raw = &body["backgroundBlur"];
@@ -172,9 +207,12 @@ async fn put_settings_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Bo
         let mut site_url = body["siteUrl"].as_str().unwrap_or("").trim().to_string();
         if !site_url.is_empty() {
             match url::Url::parse(&site_url) {
-                Ok(u) if (u.scheme() == "http" || u.scheme() == "https")
-                    && u.username().is_empty() && u.password().is_none()
-                    && u.query().is_none() && u.fragment().is_none() => {}
+                Ok(u)
+                    if (u.scheme() == "http" || u.scheme() == "https")
+                        && u.username().is_empty()
+                        && u.password().is_none()
+                        && u.query().is_none()
+                        && u.fragment().is_none() => {}
                 _ => return Err(ApiError::bad_request("请填写有效的 HTTP 或 HTTPS 站点地址")),
             }
             site_url = site_url.trim_end_matches('/').to_string();
@@ -195,33 +233,62 @@ async fn put_settings_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Bo
         if ann.is_null() {
             updated["announcement"] = announcement_default();
         } else if ann.is_object() {
-            let current_ann = updated.get("announcement").cloned().unwrap_or_else(announcement_default);
+            let current_ann = updated
+                .get("announcement")
+                .cloned()
+                .unwrap_or_else(announcement_default);
             let enabled = if ann.get("enabled").map(|v| !v.is_null()).unwrap_or(false) {
                 ann["enabled"].as_bool().unwrap_or(false)
             } else {
-                current_ann.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false)
+                current_ann
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
             };
             let content = if ann.get("content").map(|v| !v.is_null()).unwrap_or(false) {
                 announce::sanitize_announcement_html(ann["content"].as_str().unwrap_or(""))
             } else {
-                current_ann.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string()
+                current_ann
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
             };
-            let display_type = if ann.get("displayType").map(|v| !v.is_null()).unwrap_or(false) {
+            let display_type = if ann
+                .get("displayType")
+                .map(|v| !v.is_null())
+                .unwrap_or(false)
+            {
                 let dt = ann["displayType"].as_str().unwrap_or("modal");
-                if dt == "modal" || dt == "banner" { dt.to_string() } else { "modal".to_string() }
+                if dt == "modal" || dt == "banner" {
+                    dt.to_string()
+                } else {
+                    "modal".to_string()
+                }
             } else {
-                current_ann.get("displayType").and_then(|v| v.as_str()).unwrap_or("modal").to_string()
+                current_ann
+                    .get("displayType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("modal")
+                    .to_string()
             };
-            updated["announcement"] = json!({ "enabled": enabled, "content": content, "displayType": display_type });
+            updated["announcement"] =
+                json!({ "enabled": enabled, "content": content, "displayType": display_type });
         }
     }
 
-    let _ = state.db.upsert_setting("appSettings", &updated);
+    state
+        .db
+        .upsert_setting("appSettings", &updated)
+        .map_err(|e| {
+            crate::log_error!("[Settings] 写入 appSettings 失败: {}", e);
+            ApiError::internal("保存设置失败")
+        })?;
     let saved = state
         .db
-        .get_setting("appSettings")
-        .unwrap_or(updated.clone());
-    let _ = iso_now();
+        .try_get_setting("appSettings")
+        .map_err(|_| ApiError::internal("保存设置失败"))?
+        .unwrap_or(updated);
     Ok(json!({ "success": true, "message": "设置已保存", "data": saved }))
 }
 
@@ -230,7 +297,12 @@ pub async fn get_public(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/settings/public"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/settings/public"),
+        Some(addr),
+    );
     let result: Result<Value, ApiError> = (|| async {
         let value = state.db.get_setting("appSettings");
         let str_or = |v: &Value, key: &str, default: &str| -> String {
@@ -289,7 +361,12 @@ pub async fn get_stats(
     Query(query): Query<Value>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/settings/stats"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/settings/stats"),
+        Some(addr),
+    );
     let result: Result<Value, ApiError> = (|| async {
         crate::auth::require_admin(&state, &headers, "/api/settings/stats")?;
         let force_refresh = query.get("refresh").and_then(|v| v.as_str()) == Some("true");
@@ -305,11 +382,14 @@ pub async fn get_stats(
                 }
             }
         }
-        let stats = media_service::get_media_stats(&state);
+        let stats = media_service::get_media_stats(&state)?;
         let fresh_generation = state.db.media_generation() as i64;
         let mut cache = state.stats_cache.lock().unwrap();
         if generation == fresh_generation {
-            *cache = (generation, Some((generation as u64, stats.clone(), std::time::Instant::now())));
+            *cache = (
+                generation,
+                Some((generation as u64, stats.clone(), std::time::Instant::now())),
+            );
         }
         Ok(json!({ "success": true, "data": stats, "cached": false }))
     })()
@@ -331,11 +411,21 @@ pub async fn preview(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/settings/preview"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/settings/preview"),
+        Some(addr),
+    );
     let result: Result<Value, ApiError> = (|| async {
         crate::auth::require_admin(&state, &headers, "/api/settings/preview")?;
-        let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-        let body = crate::body::read_body(body, &headers, content_type).await.unwrap_or(Value::Null);
+        let content_type = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let body = crate::body::read_body(body, &headers, content_type)
+            .await
+            .unwrap_or(Value::Null);
         let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
         Ok(json!({ "content": announce::sanitize_announcement_html(content) }))
     })()

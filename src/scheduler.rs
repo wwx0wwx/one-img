@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::state::AppState;
-use crate::utils::{iso_from_millis, iso_to_millis, iso_now};
+use crate::utils::{iso_from_millis, iso_now, iso_to_millis};
 
 const RETRY_FAILED_TASKS_INTERVAL_MS: u64 = 60 * 60 * 1000; // 1 小时
 const DAILY_MAINTENANCE_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000; // 1 天
@@ -35,14 +35,16 @@ pub fn start(state: &Arc<AppState>) {
     tokio::spawn(async move {
         // 启动 60s 检查一次逾期维护（持久化 lastMaintenanceAt，避免频繁重启永久延后清理）
         tokio::time::sleep(Duration::from_secs(60)).await;
-        check_overdue_maintenance(&st);
+        let st_bg = st.clone();
+        let _ = tokio::task::spawn_blocking(move || check_overdue_maintenance(&st_bg)).await;
     });
 
     let st = state.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(DAILY_MAINTENANCE_INTERVAL_MS as u64)).await;
-            daily_maintenance(&st);
+            let st_bg = st.clone();
+            let _ = tokio::task::spawn_blocking(move || daily_maintenance(&st_bg)).await;
         }
     });
     crate::log_info!(
@@ -66,12 +68,20 @@ pub fn daily_maintenance(state: &Arc<AppState>) {
 
 fn run_daily_maintenance(state: &Arc<AppState>) -> Result<(), String> {
     // 回收站：软删除超过 30 天 → 物理删除（文件 + 记录）
-    let media_cutoff = iso_from_millis(crate::state::js_now() as i64 - RECYCLE_BIN_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+    let media_cutoff = iso_from_millis(
+        crate::state::js_now() as i64 - RECYCLE_BIN_RETENTION_DAYS * 24 * 60 * 60 * 1000,
+    );
     let expired = state.db.find_soft_deleted_expired(&media_cutoff);
     let mut removed = 0i64;
     for image in &expired {
         let deleted_at = image.deleted_at.clone().unwrap_or_default();
-        match crate::media_service::remove_media_version(state, image, true, Some(&deleted_at), false) {
+        match crate::media_service::remove_media_version(
+            state,
+            image,
+            true,
+            Some(&deleted_at),
+            false,
+        ) {
             Ok(true) => removed += 1,
             Ok(false) => {}
             Err(err) => {
@@ -88,7 +98,9 @@ fn run_daily_maintenance(state: &Arc<AppState>) -> Result<(), String> {
     }
 
     // 已完结（completed/error）审核任务超过 7 天 → 删除记录
-    let task_cutoff = iso_from_millis(crate::state::js_now() as i64 - MODERATION_TASK_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+    let task_cutoff = iso_from_millis(
+        crate::state::js_now() as i64 - MODERATION_TASK_RETENTION_DAYS * 24 * 60 * 60 * 1000,
+    );
     let removed_tasks = state.db.execute_tasks(
         "DELETE FROM moderation_tasks WHERE status IN ('completed','error') AND updatedAt < ?1",
         rusqlite::params![task_cutoff],
@@ -100,14 +112,23 @@ fn run_daily_maintenance(state: &Arc<AppState>) -> Result<(), String> {
     // cache/ 孤儿预览与过期临时文件
     let removed_cache = cleanup_orphan_preview_cache(state);
     if removed_cache > 0 {
-        crate::log_info!("[Scheduler] 已清理 {} 个孤儿或过期预览缓存文件", removed_cache);
+        crate::log_info!(
+            "[Scheduler] 已清理 {} 个孤儿或过期预览缓存文件",
+            removed_cache
+        );
     }
 
-    // 持久化维护时间
-    let _ = state.db.upsert_setting("maintenanceState", &json!({ "lastMaintenanceAt": iso_now() }));
+    // compactAllDatabases 对等：按空闲页比例决定是否 VACUUM + ANALYZE + optimize + checkpoint
+    state.db.maintain_databases()?;
 
-    // compactAllDatabases 对等：SQLite VACUUM 回收空间
-    state.db.vacuum_all();
+    // 仅维护与数据库整理成功后才持久化 lastMaintenanceAt
+    state
+        .db
+        .upsert_setting(
+            "maintenanceState",
+            &json!({ "lastMaintenanceAt": iso_now() }),
+        )
+        .map_err(|e| format!("持久化维护时间失败: {}", e))?;
     Ok(())
 }
 
@@ -133,7 +154,7 @@ pub fn cleanup_orphan_preview_cache(state: &AppState) -> i64 {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                if now_ms - mtime_ms > 60 * 60 * 1000 {
+                if now_ms.saturating_sub(mtime_ms) > 60 * 60 * 1000 {
                     if std::fs::remove_file(&full_path).is_ok() {
                         removed += 1;
                     }
@@ -154,10 +175,11 @@ pub fn cleanup_orphan_preview_cache(state: &AppState) -> i64 {
 
 /// 启动 60s 逾期检查：lastMaintenanceAt 缺失或 ≥24h → 立即维护。
 fn check_overdue_maintenance(state: &Arc<AppState>) {
-    let last = state
-        .db
-        .get_setting("maintenanceState")
-        .and_then(|v| v.get("lastMaintenanceAt").and_then(|t| t.as_str()).map(|s| s.to_string()));
+    let last = state.db.get_setting("maintenanceState").and_then(|v| {
+        v.get("lastMaintenanceAt")
+            .and_then(|t| t.as_str())
+            .map(|s| s.to_string())
+    });
     let last_ms = last.as_deref().and_then(iso_to_millis).unwrap_or(0);
     if last_ms == 0 || crate::state::js_now() as i64 - last_ms >= DAILY_MAINTENANCE_INTERVAL_MS {
         daily_maintenance(state);
@@ -171,7 +193,10 @@ fn retry_failed_moderation_tasks(state: &Arc<AppState>) {
         crate::log_info!("[Scheduler] 没有需要重试的失败审核任务");
         return;
     }
-    crate::log_info!("[Scheduler] 发现 {} 个失败的审核任务，开始重试...", failed_count);
+    crate::log_info!(
+        "[Scheduler] 发现 {} 个失败的审核任务，开始重试...",
+        failed_count
+    );
     let result = crate::moderation::retry_failed_tasks(state);
     crate::log_info!("[Scheduler] 已重置 {} 个失败的审核任务", result);
 }
@@ -181,7 +206,7 @@ mod tests {
     use super::*;
     use crate::models::{Media, ModerationTask};
 
-    fn test_state() -> Arc<AppState> {
+    fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::db::Db::open(dir.path());
         let mut config = crate::config::Config::from_env();
@@ -189,9 +214,7 @@ mod tests {
         config.trust_proxy = false;
         std::fs::create_dir_all(config.uploads_dir()).unwrap();
         std::fs::create_dir_all(config.cache_dir()).unwrap();
-        // keep tempdir alive for process lifetime（测试进程内不回收）
-        std::mem::forget(dir);
-        Arc::new(AppState::new(config, db))
+        (dir, Arc::new(AppState::new(config, db)))
     }
 
     fn sample_media(id: &str, filename: &str, deleted_days_ago: i64) -> Media {
@@ -238,7 +261,7 @@ mod tests {
 
     #[test]
     fn test_orphan_preview_cache_cleanup() {
-        let state = test_state();
+        let (_dir, state) = test_state();
         let cache = state.config.cache_dir();
         let uploads = state.config.uploads_dir();
         std::fs::write(uploads.join("src.png"), b"png").unwrap();
@@ -256,7 +279,7 @@ mod tests {
 
     #[test]
     fn test_daily_maintenance_recycle_bin_and_tasks() {
-        let state = test_state();
+        let (_dir, state) = test_state();
         let uploads = state.config.uploads_dir();
 
         // 软删除 31 天前（应清理）与 1 天前（应保留）
@@ -275,7 +298,8 @@ mod tests {
 
         // 审核任务：8 天前 completed（删）/ 2 天前 error（留）
         let old_cutoff = iso_from_millis(crate::state::js_now() as i64 - 8 * 24 * 60 * 60 * 1000);
-        let recent_cutoff = iso_from_millis(crate::state::js_now() as i64 - 2 * 24 * 60 * 60 * 1000);
+        let recent_cutoff =
+            iso_from_millis(crate::state::js_now() as i64 - 2 * 24 * 60 * 60 * 1000);
         for (id, days_marker) in [("t-old", &old_cutoff), ("t-recent", &recent_cutoff)] {
             let task = ModerationTask {
                 id: id.into(),
@@ -299,12 +323,45 @@ mod tests {
         // 过期媒体物理删除（文件 + 记录），近期保留
         assert!(!uploads.join("old.png").exists(), "过期媒体文件被物理删除");
         assert!(uploads.join("recent.png").exists());
-        assert!(state.db.query_media("SELECT * FROM media WHERE _id = ?1", rusqlite::params!["m-old"]).is_empty());
-        assert_eq!(state.db.query_media("SELECT * FROM media WHERE _id = ?1", rusqlite::params!["m-recent"]).len(), 1);
+        assert!(state
+            .db
+            .query_media(
+                "SELECT * FROM media WHERE _id = ?1",
+                rusqlite::params!["m-old"]
+            )
+            .is_empty());
+        assert_eq!(
+            state
+                .db
+                .query_media(
+                    "SELECT * FROM media WHERE _id = ?1",
+                    rusqlite::params!["m-recent"]
+                )
+                .len(),
+            1
+        );
 
         // 任务清理
-        assert_eq!(state.db.query_tasks("SELECT * FROM moderation_tasks WHERE _id = ?1", rusqlite::params!["t-old"]).len(), 0);
-        assert_eq!(state.db.query_tasks("SELECT * FROM moderation_tasks WHERE _id = ?1", rusqlite::params!["t-recent"]).len(), 1);
+        assert_eq!(
+            state
+                .db
+                .query_tasks(
+                    "SELECT * FROM moderation_tasks WHERE _id = ?1",
+                    rusqlite::params!["t-old"]
+                )
+                .len(),
+            0
+        );
+        assert_eq!(
+            state
+                .db
+                .query_tasks(
+                    "SELECT * FROM moderation_tasks WHERE _id = ?1",
+                    rusqlite::params!["t-recent"]
+                )
+                .len(),
+            1
+        );
 
         // lastMaintenanceAt 持久化
         let st = state.db.get_setting("maintenanceState").unwrap();

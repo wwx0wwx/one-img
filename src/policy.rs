@@ -54,7 +54,10 @@ pub fn processing_to_flat(processing: &Value) -> Value {
 
 pub fn flat_to_processing(flat: &Value) -> Value {
     let quality = flat.get("compressionQuality").and_then(|v| v.as_f64());
-    let convert = match (flat.get("convertToPng").and_then(|v| v.as_bool()), flat.get("convertToWebp").and_then(|v| v.as_bool())) {
+    let convert = match (
+        flat.get("convertToPng").and_then(|v| v.as_bool()),
+        flat.get("convertToWebp").and_then(|v| v.as_bool()),
+    ) {
         (Some(true), _) => "png",
         (_, Some(true)) => "webp",
         _ => "none",
@@ -69,10 +72,18 @@ pub fn flat_to_processing(flat: &Value) -> Value {
 /// mergeProcessing（config PUT 的 body 覆盖；convertToPng/convertToWebp 互斥）。
 pub fn merge_processing(current: &Value, body: &Value) -> Value {
     let mut flat = processing_to_flat(current);
-    if body.get("convertToPng").map(|v| v == &Value::Bool(true)).unwrap_or(false) {
+    if body
+        .get("convertToPng")
+        .map(|v| v == &Value::Bool(true))
+        .unwrap_or(false)
+    {
         flat["convertToWebp"] = json!(false);
     }
-    if body.get("convertToWebp").map(|v| v == &Value::Bool(true)).unwrap_or(false) {
+    if body
+        .get("convertToWebp")
+        .map(|v| v == &Value::Bool(true))
+        .unwrap_or(false)
+    {
         flat["convertToPng"] = json!(false);
     }
     // JS：{...flat, ...body} —— body 全字段覆盖 flat（含两个 convertTo 标志）
@@ -126,7 +137,10 @@ fn normalize_allowed_extensions(value: &Value) -> Vec<String> {
                     out.push(s);
                 }
             }
-            let valid: Vec<String> = out.into_iter().filter(|s| all.contains(&s.as_str())).collect();
+            let valid: Vec<String> = out
+                .into_iter()
+                .filter(|s| all.contains(&s.as_str()))
+                .collect();
             if !valid.is_empty() {
                 valid
             } else {
@@ -153,15 +167,27 @@ pub fn normalize_policy(value: &Value) -> Value {
     let d = default_upload_policy();
     let limit = |k: &str| -> u64 {
         let default_v = d["limits"][k].as_f64().unwrap_or(10.0);
-        positive_round(value.get("limits").and_then(|l| l.get(k)).and_then(|v| v.as_f64()), default_v) as u64
+        positive_round(
+            value
+                .get("limits")
+                .and_then(|l| l.get(k))
+                .and_then(|v| v.as_f64()),
+            default_v,
+        ) as u64
     };
     let size = |k: &str| -> i64 {
         let default_v = d["sizeLimits"][k].as_f64().unwrap_or(0.0);
-        positive_round_i64(value.get("sizeLimits").and_then(|l| l.get(k)), default_v as i64)
+        positive_round_i64(
+            value.get("sizeLimits").and_then(|l| l.get(k)),
+            default_v as i64,
+        )
     };
     let processing = value.get("processing").cloned().unwrap_or(json!({}));
     let quality = processing.get("quality").and_then(|v| v.as_f64());
-    let convert_to = processing.get("convertTo").and_then(|v| v.as_str()).unwrap_or("none");
+    let convert_to = processing
+        .get("convertTo")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none");
     let revision = value.get("revision").and_then(|v| v.as_str()).unwrap_or("");
 
     normalize_json_numbers(json!({
@@ -196,7 +222,10 @@ pub fn get_upload_policy(db: &Db) -> Value {
         None => normalize_policy(&default_upload_policy()),
     };
     for key in ["anonymous", "user", "admin"] {
-        let clamped = policy["sizeLimits"][key].as_i64().unwrap_or(0).min(100 * 1024 * 1024);
+        let clamped = policy["sizeLimits"][key]
+            .as_i64()
+            .unwrap_or(0)
+            .min(100 * 1024 * 1024);
         policy["sizeLimits"][key] = json!(clamped);
     }
     policy
@@ -220,9 +249,15 @@ pub fn validate_provider_config(provider_key: &str, config: &Value) -> Result<()
     Ok(())
 }
 
-/// saveUploadPolicy：revision 乐观并发 + 校验。
-pub fn save_upload_policy(db: &Db, policy: Value, require_revision: bool) -> Result<Value, ApiError> {
-    let current = db.get_setting_doc("uploadPolicy");
+/// saveUploadPolicy：revision 乐观并发 + 校验（严格区分数据库错误 500 与 revision 冲突 409）。
+pub fn save_upload_policy(
+    db: &Db,
+    policy: Value,
+    require_revision: bool,
+) -> Result<Value, ApiError> {
+    let current = db
+        .try_get_setting_doc("uploadPolicy")
+        .map_err(|_| ApiError::internal("读取上传策略失败"))?;
     let expected = current
         .as_ref()
         .and_then(|(v, _)| v.get("revision"))
@@ -232,7 +267,10 @@ pub fn save_upload_policy(db: &Db, policy: Value, require_revision: bool) -> Res
     let doc_exists = current.is_some();
 
     let conflict = || ApiError::conflict("策略已被修改，请刷新后重试");
-    let incoming_revision = policy.get("revision").and_then(|r| r.as_str()).map(|s| s.to_string());
+    let incoming_revision = policy
+        .get("revision")
+        .and_then(|r| r.as_str())
+        .map(|s| s.to_string());
 
     if doc_exists && require_revision && incoming_revision.is_none() {
         return Err(conflict());
@@ -244,7 +282,11 @@ pub fn save_upload_policy(db: &Db, policy: Value, require_revision: bool) -> Res
     }
 
     // 扩展名列表非空且全部合法
-    let exts = policy.get("allowedExtensions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let exts = policy
+        .get("allowedExtensions")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
     if exts.is_empty()
         || exts.iter().any(|e| {
             let s = e.as_str().unwrap_or("");
@@ -254,7 +296,7 @@ pub fn save_upload_policy(db: &Db, policy: Value, require_revision: bool) -> Res
         return Err(ApiError::bad_request("请至少选择一种有效格式"));
     }
 
-    let mut merged = {
+    let merged = {
         let mut p = policy.clone();
         p["revision"] = json!(uuid_v4());
         normalize_policy(&p)
@@ -262,8 +304,16 @@ pub fn save_upload_policy(db: &Db, policy: Value, require_revision: bool) -> Res
 
     // contentSafety 启用时校验厂商配置
     let cs = merged["contentSafety"].clone();
-    if cs.get("enabled").map(|v| v == &Value::Bool(true)).unwrap_or(false) {
-        let provider = cs.get("provider").and_then(|v| v.as_str()).unwrap_or("nsfwdet").to_string();
+    if cs
+        .get("enabled")
+        .map(|v| v == &Value::Bool(true))
+        .unwrap_or(false)
+    {
+        let provider = cs
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or("nsfwdet")
+            .to_string();
         let provider_config = cs
             .get("providers")
             .and_then(|p| p.get(&provider))
@@ -291,7 +341,9 @@ pub fn save_upload_policy(db: &Db, policy: Value, require_revision: bool) -> Res
         .iter()
         .any(|k| merged["sizeLimits"][k].as_i64().unwrap_or(0) > 100 * 1024 * 1024);
     if quality > 100.0 || sizes_over {
-        return Err(ApiError::bad_request("图片质量不可超过 100，单文件上限不可超过 100MB"));
+        return Err(ApiError::bad_request(
+            "图片质量不可超过 100，单文件上限不可超过 100MB",
+        ));
     }
 
     if !doc_exists {
@@ -300,7 +352,10 @@ pub fn save_upload_policy(db: &Db, policy: Value, require_revision: bool) -> Res
     } else {
         // 条件更新（value.revision 匹配）；同一互斥锁内读判写，天然原子
         let (current_value, _) = current.unwrap();
-        let current_rev = current_value.get("revision").and_then(|r| r.as_str()).unwrap_or("initial");
+        let current_rev = current_value
+            .get("revision")
+            .and_then(|r| r.as_str())
+            .unwrap_or("initial");
         if current_rev != expected {
             return Err(conflict());
         }
@@ -312,8 +367,10 @@ pub fn save_upload_policy(db: &Db, policy: Value, require_revision: bool) -> Res
                 "UPDATE settings SET value = ?1, updatedAt = ?2 WHERE key = 'uploadPolicy' AND json_extract(value, '$.revision') = ?3",
                 rusqlite::params![json_str, now, expected],
             )
-            .map(|n| n as i64)
-            .unwrap_or(0)
+            .map_err(|e| {
+                crate::log_error!("[UploadPolicy] 更新策略写入失败: {}", e);
+                ApiError::internal("保存策略失败")
+            })?
         };
         if n == 0 {
             return Err(conflict());
@@ -402,10 +459,16 @@ mod tests {
         assert_eq!(back, nested);
 
         // mergeProcessing：convertToPng 优先级覆盖 webp
-        let merged = merge_processing(&json!({ "quality": 80, "convertTo": "webp" }), &json!({ "convertToPng": true }));
+        let merged = merge_processing(
+            &json!({ "quality": 80, "convertTo": "webp" }),
+            &json!({ "convertToPng": true }),
+        );
         assert_eq!(merged["convertTo"], json!("png"));
         // body 覆盖优先：convertToWebp=true 清除 convertToPng
-        let merged2 = merge_processing(&json!({ "quality": 80, "convertTo": "png" }), &json!({ "convertToWebp": true }));
+        let merged2 = merge_processing(
+            &json!({ "quality": 80, "convertTo": "png" }),
+            &json!({ "convertToWebp": true }),
+        );
         assert_eq!(merged2["convertTo"], json!("webp"));
     }
 
@@ -423,8 +486,12 @@ mod tests {
         assert_eq!(p["processing"]["quality"], json!(101));
         assert_eq!(p["defaultUserVisibility"], json!("public"));
         assert_eq!(p["revision"], json!("initial"));
-        let exts: Vec<String> = p["allowedExtensions"].as_array().unwrap().iter()
-            .map(|v| v.as_str().unwrap().to_string()).collect();
+        let exts: Vec<String> = p["allowedExtensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
         assert_eq!(exts, vec!["png"]);
     }
 

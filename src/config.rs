@@ -24,8 +24,6 @@ pub struct Config {
     pub telegram_api_url: String,
     pub host: String,
     pub port: u16,
-    /// 前端静态产物目录（nuxt generate 的 .output/public）
-    pub frontend_dir: PathBuf,
 }
 
 impl Config {
@@ -56,19 +54,30 @@ impl Config {
 
         Config {
             data_root,
-            jwt_secret: std::env::var("JWT_SECRET").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-            oneimg_secret_key: std::env::var("ONEIMG_SECRET_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            jwt_secret: std::env::var("JWT_SECRET")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            oneimg_secret_key: std::env::var("ONEIMG_SECRET_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             trust_proxy: std::env::var("TRUST_PROXY").as_deref() == Ok("1"),
             spoof_referer: std::env::var("ONEIMG_SPOOF_REFERER").as_deref() == Ok("1"),
-            nsfwdet_api_key: std::env::var("NSFWDET_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-            nsfw_detector_api_key: std::env::var("NSFW_DETECTOR_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            nsfwdet_api_key: std::env::var("NSFWDET_API_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            nsfw_detector_api_key: std::env::var("NSFW_DETECTOR_API_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             telegram_api_url: std::env::var("TELEGRAM_API_URL")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "https://api.telegram.org".to_string()),
             host,
             port,
-            frontend_dir: PathBuf::from(std::env::var("ONEIMG_FRONTEND_DIR").unwrap_or_else(|_| "frontend".to_string())),
         }
     }
 

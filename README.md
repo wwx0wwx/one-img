@@ -6,7 +6,7 @@
 - **存储**：SQLite（rusqlite bundled + WAL），6 个库文件对应原版 6 个 NeDB 集合：
   `users.db / media.db / apikeys.db / settings.db / moderation_tasks.db / ip_blacklist.db`
 - **媒体**：15 格式（图片 jpeg/jpg/png/gif/webp/avif/svg/bmp/ico/apng/tiff/tif + 视频 mp4/webm/mov）魔数嗅探、
-  处理/预览（image crate + ffprobe；1-bit/调色板 TIFF 经 ImageMagick `convert` 回退）、Range 流式、
+  处理/预览（image crate + ImageMagick `libwebp`/TIFF 回退 + ffprobe；自动跳过 APNG/动画 WebP/多页 TIFF/序列 AVIF 防丢帧丢页）、Range 流式、
   ETag/304、播放授权 cookie（oneimg-play）、SVG 强制 attachment + 沙箱 CSP
 - **安全**：bcrypt-10 + JWT(7 天, tokenVersion 撤销)、登录/上传限流、IP 黑名单、SSRF netGuard
   （全私网 CIDR 表 + DNS 钉死连接 + 拒 3xx + identity 编码）、公告 HTML 消毒、
@@ -77,11 +77,15 @@ scripts/restore.sh /root/oneimg-backups/20260101_000000 /path/to/restored
 
 # 重置管理员密码（停机后运行；密码从 stdin 读取，8-128 位单行）
 echo 'new-password-123' | ./target/release/oneimg-rs reset-password oneimg-admin
+# 离线数据库导出（SQLite Online Backup API + PRAGMA quick_check）
+./target/release/oneimg-rs snapshot-db /path/to/src/db /path/to/dst/db
 ```
 
-备份脚本在暂存副本上用独立 SHA-256 清单逐项核对，再用 `oneimg-rs check-data --strict`
-做数据库/媒体一致性检查（至少一名 admin、无缺失/悬空/孤儿记录），硬链接增量（rsync
-`--checksum --link-dest`），7 天轮换且至少保留上一恢复点。
+备份脚本先在停写的健康源上独立生成 SHA-256 清单逐项核对，再通过 `oneimg-rs snapshot-db` 调用
+SQLite Online Backup API 导出全部 6 个数据库（完整保留 WAL 已提交记录，不触碰源目录），
+随后用 `oneimg-rs check-data --strict` 做 6 库 `PRAGMA quick_check`、全表严格行校验与媒体一致性检查
+（至少一名 admin、无损坏行、无缺失/悬空/孤儿记录），硬链接增量（rsync `--checksum --link-dest`），
+7 天轮换且至少保留上一恢复点。
 
 ## 项目结构
 
@@ -116,13 +120,18 @@ Dockerfile docker-compose.yml
    加密密文格式一致（`enc:v1:` + AES-256-GCM），但 SQLite 库文件为二进制。
 2. **错误原因短语**：Node 会把 statusText 写入 HTTP 状态行（如 `404 Server Error`），
    hyper 使用标准 reason phrase；`statusCode`/`statusMessage`/`message` JSON 体完全一致。
-3. **WebP 重编码**：image crate 仅支持无损 WebP（质量参数对 WebP 不生效，等效于原版
-   `convertTo:'none'` 行为）；上传/直链/缩略均不受影响。
+3. **WebP 有损重编码与 JPEG 质量**：JPEG 透传质量参数给 `JpegEncoder`；WebP 优先经 ImageMagick
+   （`libwebp`，`-define webp:lossless=false -quality N`）执行有损压缩，避免无损体积膨胀；
+   同格式仅压缩时若产物更大则保留原件；多帧/多页图像（APNG / 动画 WebP / 多页 TIFF / 序列 AVIF）
+   自动跳过重编码。
 4. **TIFF 解码**：sharp→image crate；1-bit/调色板 TIFF 由手动 IFD 解析维度、预览经
-   ImageMagick 生成，像素级输出与 libvips 可能有可忽略差异。
-5. **邮件服务商预设**：nodemailer services.json 全表 → 内置常见 12 家；未收录服务名报
+   ImageMagick（仅取第 0 页 `[0]` 并限制内存/耗时）生成，像素级输出与 libvips 可能有可忽略差异。
+5. **版本检查**：`GET /api/version/check` 返回当前 Rust 服务版本（`CARGO_PKG_VERSION`），并检查本仓库
+   （`wwx0wwx/one-img`）的 `Cargo.toml`（失败时回退 GitHub Releases API）。
+6. **邮件服务商预设**：nodemailer services.json 全表 → 内置常见 12 家；未收录服务名报
    `服务未找到: X`。
-6. **前端构建标识**：静态壳内 buildId 属本仓库 generate 产物（与所附 `/_nuxt/` 资源自洽）。
+7. **前端静态产物**：由 `wwx0wwx/oneimg-new` v2.4.0 前端经 `pnpm generate` 生成并内嵌（含 TIFF 原件下载、
+   转码后扩展名对齐与上传收尾取消同步修复），资源目录采用版本化前缀防止 CDN 混用缓存。
 
 ## License
 

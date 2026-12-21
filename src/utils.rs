@@ -87,18 +87,6 @@ macro_rules! log_warn {
     };
 }
 
-/// JS `Math.random()` 等价（调用方自行处理比较逻辑）。
-pub fn rand_f64() -> f64 {
-    use rand::Rng;
-    rand::thread_rng().gen::<f64>()
-}
-
-pub fn rand_range(len: usize) -> usize {
-    if len == 0 { return 0; }
-    use rand::Rng;
-    rand::thread_rng().gen_range(0..len)
-}
-
 /// JS Number 语义修正：serde_json 的 f64 整数值序列化为 "65.0"，
 /// 而 JS JSON.stringify(65) 输出 "65"。递归把整值 f64 归一为整数。
 pub fn normalize_json_numbers(v: serde_json::Value) -> serde_json::Value {
@@ -111,10 +99,14 @@ pub fn normalize_json_numbers(v: serde_json::Value) -> serde_json::Value {
             }
             serde_json::Value::Number(n)
         }
-        serde_json::Value::Array(arr) => serde_json::Value::Array(arr.into_iter().map(normalize_json_numbers).collect()),
-        serde_json::Value::Object(obj) => {
-            serde_json::Value::Object(obj.into_iter().map(|(k, v)| (k, normalize_json_numbers(v))).collect())
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.into_iter().map(normalize_json_numbers).collect())
         }
+        serde_json::Value::Object(obj) => serde_json::Value::Object(
+            obj.into_iter()
+                .map(|(k, v)| (k, normalize_json_numbers(v)))
+                .collect(),
+        ),
         other => other,
     }
 }

@@ -9,9 +9,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::error::ApiError;
+use crate::media_service;
 use crate::policy;
 use crate::routes::{ctx, respond, Api};
-use crate::media_service;
 use crate::state::AppState;
 
 fn media_config_view(policy: &Value) -> Value {
@@ -30,7 +30,12 @@ pub async fn get_config(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/media/config"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/media/config"),
+        Some(addr),
+    );
     let policy = policy::get_upload_policy(&state.db);
     let view = media_config_view(&policy);
     respond(Ok(json!({ "success": true, "data": view })), &req.url)
@@ -42,14 +47,22 @@ pub async fn put_config(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/media/config"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/media/config"),
+        Some(addr),
+    );
     let result = put_config_inner(&state, &headers, body).await;
     respond(result, &req.url)
 }
 
 async fn put_config_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Body) -> Api {
     crate::auth::require_admin(state, headers, "/api/media/config")?;
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
 
     let policy = policy::get_upload_policy(&state.db);
@@ -60,7 +73,10 @@ async fn put_config_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Body
         }
     };
     let size = |key: &str, body_key: &str| -> i64 {
-        round_positive(body.get(body_key), policy["sizeLimits"][key].as_i64().unwrap_or(0))
+        round_positive(
+            body.get(body_key),
+            policy["sizeLimits"][key].as_i64().unwrap_or(0),
+        )
     };
     let next = json!({
         "revision": policy["revision"],
@@ -97,7 +113,12 @@ pub async fn play(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/media/play"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/media/play"),
+        Some(addr),
+    );
     match play_inner(&state, &headers, body).await {
         Ok(outcome) => match outcome {
             PlayOutcome::Plain(v) => respond(Ok(v), &req.url),
@@ -120,9 +141,16 @@ enum PlayOutcome {
     WithCookie(Value, Option<String>),
 }
 
-async fn play_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Body) -> Result<PlayOutcome, ApiError> {
+async fn play_inner(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<PlayOutcome, ApiError> {
     let user = crate::auth::require_auth_user(state, headers, "/api/media/play")?;
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
     if body.is_null() || !body.is_object() {
         return Err(ApiError::bad_request("缺少有效的媒体标识"));
@@ -155,7 +183,10 @@ async fn play_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Body) -> R
         if secure { "; Secure" } else { "" }
     );
 
-    Ok(PlayOutcome::WithCookie(json!({ "success": true }), Some(cookie)))
+    Ok(PlayOutcome::WithCookie(
+        json!({ "success": true }),
+        Some(cookie),
+    ))
 }
 
 // ============ GET /api/media/{uuid} 与 POST /api/media/links ============
@@ -167,7 +198,12 @@ pub async fn get_media(
     Path(uuid): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/media/:uuid"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/media/:uuid"),
+        Some(addr),
+    );
     let result = (|| async {
         let user = crate::auth::get_auth_user(&state, &headers);
         let media = crate::routes::i::assert_media_access(&state, user.as_ref(), &uuid)?;
@@ -246,7 +282,11 @@ pub fn format_media_link(
     match link_format {
         "html" => {
             if is_video {
-                format!("<video controls src=\"{}\" title=\"{}\"></video>", escape_html(&url), alt)
+                format!(
+                    "<video controls src=\"{}\" title=\"{}\"></video>",
+                    escape_html(&url),
+                    alt
+                )
             } else {
                 format!("<img src=\"{}\" alt=\"{}\" />", escape_html(&url), alt)
             }
@@ -276,22 +316,34 @@ pub async fn links(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/media/links"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/media/links"),
+        Some(addr),
+    );
     let result = links_inner(&state, &headers, body).await;
     respond(result, &req.url)
 }
 
 async fn links_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Body) -> Api {
     let user = crate::auth::require_auth_user(state, headers, "/api/media/links")?;
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
     if body.is_null() || !body.is_object() || body.is_array() {
         return Err(ApiError::bad_request("请求体格式错误"));
     }
-    let mut ids: Vec<String> = body
+    let ids: Vec<String> = body
         .get("ids")
         .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|i| i.as_str().map(|s| s.to_string())).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|i| i.as_str().map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_default();
     let ids = crate::routes::dedup_preserve_order(ids);
     if ids.len() > 200 {

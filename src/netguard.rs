@@ -3,11 +3,11 @@
 //! - resolveOutboundAddr：解析并校验，返回可安全连接的 IP（防 DNS rebinding）
 //! - pinnedFetch：固定 IP 出站请求（超时 + 响应大小上限）
 
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use crate::error::ApiError;
-use crate::routes::blacklist::{is_ipv4, is_ipv6, parse_ipv6_hextets};
+use crate::routes::blacklist::{is_ipv4, parse_ipv6_hextets};
 
 /// normalizeIpForCheck：trim + 剥方括号。
 pub fn normalize_ip_for_check(ip: &str) -> String {
@@ -78,7 +78,12 @@ pub fn is_private_ip(ip: &str) -> bool {
     if all_zero_prefix5 && h[5] == 0xffff {
         let hi = h[6];
         let lo = h[7];
-        let octets = [((hi >> 8) & 255) as u8, (hi & 255) as u8, ((lo >> 8) & 255) as u8, (lo & 255) as u8];
+        let octets = [
+            ((hi >> 8) & 255) as u8,
+            (hi & 255) as u8,
+            ((lo >> 8) & 255) as u8,
+            (lo & 255) as u8,
+        ];
         return is_private_ipv4_bytes(&octets);
     }
     // ::ffff:0:0:0/96 IPv4-translated
@@ -134,47 +139,48 @@ fn is_forbidden_hostname(hostname: &str) -> bool {
     if trimmed == "localhost" {
         return true;
     }
-    if trimmed.ends_with(".local") || trimmed.ends_with(".localhost") || trimmed.ends_with(".internal") {
+    if trimmed.ends_with(".local")
+        || trimmed.ends_with(".localhost")
+        || trimmed.ends_with(".internal")
+    {
         return true;
     }
     false
 }
 
-/// resolveOutboundAddr：解析并校验；返回可安全连接的 IP（防 rebinding 的钉死目标）。
-/// 混合记录（私网 + 公网）保守拒绝；解析失败 fail-closed。
-pub fn resolve_outbound_addr(hostname: &str) -> Result<IpAddr, ApiError> {
-    let hostname = normalize_ip_for_check(hostname).to_lowercase();
+/// 异步 DNS 解析全部记录（非阻塞，不占用 Tokio 工作线程）。
+async fn lookup_all_async(hostname: &str, port: u16) -> Result<Vec<IpAddr>, ApiError> {
+    let addrs = tokio::net::lookup_host((hostname, port))
+        .await
+        .map_err(|_| ApiError::bad_request("无法解析的主机名"))?;
+    Ok(addrs.map(|a| a.ip()).collect())
+}
 
-    if let Ok(ip) = hostname.parse::<IpAddr>() {
-        if is_private_ip(&hostname) {
+/// 异步解析并校验出站目标，返回所有已验证公网 IP（单次解析防 TOCTOU/rebinding）。
+pub async fn resolve_pinned_async(host: &str, port: u16) -> Result<Vec<IpAddr>, ApiError> {
+    let normalized = normalize_ip_for_check(host).to_lowercase();
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        if is_private_ip(&normalized) {
             return Err(ApiError::bad_request("不允许访问本地或内网地址"));
         }
-        return Ok(ip);
+        return Ok(vec![ip]);
     }
-    resolve_pinned(&hostname, 80).map(|(ip, _)| ip)
-}
-
-/// assertSafeOutboundUrl：仅 http/https + 私网拒绝。
-pub fn assert_safe_outbound_url(raw_url: &str) -> Result<url::Url, ApiError> {
-    let url = url::Url::parse(raw_url).map_err(|_| ApiError::bad_request("无效的 URL"))?;
-    if url.scheme() != "http" && url.scheme() != "https" {
-        return Err(ApiError::bad_request("仅允许 http/https 协议"));
+    if is_forbidden_hostname(&normalized) {
+        return Err(ApiError::bad_request("不允许访问本地或内网地址"));
     }
-    resolve_outbound_addr(url.host_str().unwrap_or(""))?;
-    Ok(url)
-}
-
-/// DNS 解析全部记录（返回 IP 列表；失败 → Err）。
-pub fn lookup_all(hostname: &str, port: u16) -> Result<Vec<IpAddr>, ApiError> {
-    let host_port = format!("{}:{}", hostname, port);
-    let addrs: Vec<SocketAddr> = host_port
-        .to_socket_addrs()
-        .map(|i| i.collect())
+    let records = lookup_all_async(&normalized, port)
+        .await
         .map_err(|_| ApiError::bad_request("无法解析的主机名"))?;
-    Ok(addrs.into_iter().map(|a| a.ip()).collect())
+    if records.is_empty() {
+        return Err(ApiError::bad_request("不允许访问本地或内网地址"));
+    }
+    if records.iter().any(|ip| is_private_ip(&ip.to_string())) {
+        return Err(ApiError::bad_request("不允许访问本地或内网地址"));
+    }
+    Ok(records)
 }
 
-/// pinnedFetch：解析校验后把连接钉死到已验证 IP；不跟随重定向；超时与大小上限。
+/// pinnedFetch：异步解析校验后把连接钉死到已验证 IP；不跟随重定向；超时与大小上限。
 pub async fn pinned_fetch(
     raw_url: &str,
     method: &str,
@@ -189,33 +195,70 @@ pub async fn pinned_fetch(
     }
     let host = url.host_str().unwrap_or("").to_string();
     let port = url.port_or_known_default().unwrap_or(80);
+    let all_records = resolve_pinned_async(&host, port).await?;
+    pinned_fetch_with_addrs(
+        url,
+        &host,
+        port,
+        all_records,
+        method,
+        headers,
+        body,
+        timeout_ms,
+        max_bytes,
+    )
+    .await
+}
 
-    let (pinned_ip, all_records) = resolve_pinned(&host, port)?;
-
-    // 域名形式：把该 host 的全部解析记录注册到 resolve（连接钉死到首条）
+/// 使用已校验的 IP 列表发起钉死连接请求（避免调用方二次 DNS 解析）。
+pub async fn pinned_fetch_with_addrs(
+    url: url::Url,
+    host: &str,
+    port: u16,
+    all_records: Vec<IpAddr>,
+    method: &str,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+    timeout_ms: u64,
+    max_bytes: usize,
+) -> Result<PinnedResponse, ApiError> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(timeout_ms))
         .no_proxy()
-        .resolve_to_addrs(&host, &all_records.iter().map(|ip| SocketAddr::new(*ip, port)).collect::<Vec<_>>())
+        .resolve_to_addrs(
+            host,
+            &all_records
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, port))
+                .collect::<Vec<_>>(),
+        )
         .build()
         .map_err(|e| ApiError::internal(format!("构建出站客户端失败: {}", e)))?;
-    let _ = pinned_ip;
 
-    let mut req = client.request(method.parse().unwrap_or(reqwest::Method::GET), url.clone());
+    let mut req = client.request(method.parse().unwrap_or(reqwest::Method::GET), url);
     for (k, v) in headers {
         req = req.header(k, v);
     }
     if let Some(b) = body {
         req = req.body(b);
     }
-    let resp = req.send().await.map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let status = resp.status().as_u16();
     let resp_headers = resp
         .headers()
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
         .collect::<Vec<_>>();
+    // 提前拦截声明超限的 Content-Length，避免先读满内存再报错
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(ApiError::bad_request("响应体积超过上限"));
+        }
+    }
     let mut received: usize = 0;
     let mut chunks: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
@@ -235,26 +278,6 @@ pub async fn pinned_fetch(
     })
 }
 
-fn resolve_pinned(host: &str, port: u16) -> Result<(IpAddr, Vec<IpAddr>), ApiError> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_private_ip(host) {
-            return Err(ApiError::bad_request("不允许访问本地或内网地址"));
-        }
-        return Ok((ip, vec![ip]));
-    }
-    if is_forbidden_hostname(host) {
-        return Err(ApiError::bad_request("不允许访问本地或内网地址"));
-    }
-    let records = lookup_all(host, port).map_err(|_| ApiError::bad_request("无法解析的主机名"))?;
-    if records.is_empty() {
-        return Err(ApiError::bad_request("不允许访问本地或内网地址"));
-    }
-    if records.iter().any(|ip| is_private_ip(&ip.to_string())) {
-        return Err(ApiError::bad_request("不允许访问本地或内网地址"));
-    }
-    Ok((records[0], records))
-}
-
 pub struct PinnedResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
@@ -267,26 +290,71 @@ mod tests {
 
     #[test]
     fn test_private_ipv4_vectors() {
-        for v in ["127.0.0.1", "10.0.0.1", "192.168.1.1", "172.16.0.1", "172.31.255.1",
-                  "169.254.169.254", "100.64.0.1", "0.0.0.0", "0.1.2.3", "224.0.0.1",
-                  "239.255.255.1", "240.0.0.1", "255.255.255.255", "192.0.0.8", "192.0.2.1",
-                  "198.18.0.1", "198.19.255.1"] {
+        for v in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "192.168.1.1",
+            "172.16.0.1",
+            "172.31.255.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "224.0.0.1",
+            "239.255.255.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "192.0.0.8",
+            "192.0.2.1",
+            "198.18.0.1",
+            "198.19.255.1",
+        ] {
             assert!(is_private_ip(v), "应判定私网: {}", v);
         }
-        for v in ["8.8.8.8", "1.1.1.1", "216.23.81.239", "172.32.0.1", "172.15.255.1",
-                  "100.63.0.1", "100.128.0.1"] {
+        for v in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "216.23.81.239",
+            "172.32.0.1",
+            "172.15.255.1",
+            "100.63.0.1",
+            "100.128.0.1",
+        ] {
             assert!(!is_private_ip(v), "不应判定私网: {}", v);
         }
     }
 
     #[test]
     fn test_private_ipv6_vectors() {
-        for v in ["::", "::1", "[::1]", "[::ffff:127.0.0.1]", "::ffff:127.0.0.1", "::ffff:7f00:1",
-                  "::ffff:10.0.0.5", "::ffff:a00:5", "::127.0.0.1", "2002:7f00:1", "64:ff9b::7f00:1",
-                  "fc00::1", "fd12::1", "fe80::1", "fe90::1", "fea0::1", "feb0::1", "fec0::1",
-                  "ff02::1", "0:0:0:0:0:0:0:1", "0000:0000:0000:0000:0000:0000:0000:0001", "::0",
-                  "0:0:0:0:0:ffff:7f00:1", "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
-                  "fe80::1%eth0", "", "garbage"] {
+        for v in [
+            "::",
+            "::1",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+            "::ffff:127.0.0.1",
+            "::ffff:7f00:1",
+            "::ffff:10.0.0.5",
+            "::ffff:a00:5",
+            "::127.0.0.1",
+            "2002:7f00:1",
+            "64:ff9b::7f00:1",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "fe90::1",
+            "fea0::1",
+            "feb0::1",
+            "fec0::1",
+            "ff02::1",
+            "0:0:0:0:0:0:0:1",
+            "0000:0000:0000:0000:0000:0000:0000:0001",
+            "::0",
+            "0:0:0:0:0:ffff:7f00:1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "fe80::1%eth0",
+            "",
+            "garbage",
+        ] {
             assert!(is_private_ip(v), "应判定私网: {}", v);
         }
         for v in ["2606:4700::1", "2a0e:97c0::1"] {

@@ -8,16 +8,32 @@ use axum::response::Response;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use once_cell::sync::Lazy;
+use regex::Regex;
 use serde_json::Value;
 
 use crate::error::ApiError;
 use crate::formats::normalize_extension;
-use crate::media_service;
 use crate::state::AppState;
 use crate::utils::sha256_hex;
 
+static RE_MEDIA_PATH: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^([a-f0-9-]+)\.(\w+)$").unwrap());
+static RE_BYTE_RANGE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^bytes=(\d*)-(\d*)$").unwrap());
+
+pub fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let target = etag.strip_prefix("W/").unwrap_or(etag).trim();
+    if_none_match.split(',').any(|part| {
+        let p = part.trim();
+        p == "*" || p.strip_prefix("W/").unwrap_or(p).trim() == target
+    })
+}
+
 /// mediaService.assertMediaAccess。
-pub fn assert_media_access(state: &AppState, user: Option<&crate::auth::AuthUser>, uuid: &str) -> Result<crate::models::Media, ApiError> {
+pub fn assert_media_access(
+    state: &AppState,
+    user: Option<&crate::auth::AuthUser>,
+    uuid: &str,
+) -> Result<crate::models::Media, ApiError> {
     let media = state
         .db
         .find_media_by_uuid(uuid)
@@ -94,9 +110,9 @@ async fn serve_media_inner(
     _addr: SocketAddr,
     is_head: bool,
 ) -> Result<Response, ApiError> {
-    // /^([a-f0-9-]+)\.(\w+)$/i
-    let re = regex::Regex::new(r"(?i)^([a-f0-9-]+)\.(\w+)$").unwrap();
-    let caps = re.captures(path).ok_or_else(|| ApiError::not_found("媒体不存在"))?;
+    let caps = RE_MEDIA_PATH
+        .captures(path)
+        .ok_or_else(|| ApiError::not_found("媒体不存在"))?;
     let uuid = caps.get(1).unwrap().as_str().to_string();
     let ext = caps.get(2).unwrap().as_str().to_string();
 
@@ -120,11 +136,32 @@ async fn serve_media_inner(
         && media.moderation_status != "pending"
         && media.moderation_status != "failed";
 
+    let cache_control = if is_public_approved {
+        "private, max-age=0, must-revalidate"
+    } else {
+        "private, no-store, max-age=0"
+    };
+
     // TIFF ?preview=1 → 宽 2048 PNG
     if actual_ext == "tiff" && query.get("preview").and_then(|v| v.as_str()) == Some("1") {
-        let preview_etag = format!("\"{}\"", sha256_hex(format!("{}{}:preview", media.uuid, media.updated_at).as_bytes()));
-        if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(preview_etag.as_str()) {
-            return Ok(empty_response(StatusCode::NOT_MODIFIED, &[("ETag", preview_etag.clone())]));
+        let preview_etag = format!(
+            "\"{}\"",
+            sha256_hex(format!("{}{}:preview", media.uuid, media.updated_at).as_bytes())
+        );
+        if headers
+            .get("if-none-match")
+            .and_then(|v| v.to_str().ok())
+            .map(|h| etag_matches(h, &preview_etag))
+            .unwrap_or(false)
+        {
+            return Ok(empty_response(
+                StatusCode::NOT_MODIFIED,
+                &[
+                    ("ETag", preview_etag),
+                    ("Cache-Control", cache_control.to_string()),
+                    ("X-Content-Type-Options", "nosniff".to_string()),
+                ],
+            ));
         }
         let image = get_or_build_tiff_preview(state, &file_path, &media.filename).await?;
         let builder = Response::builder()
@@ -132,12 +169,13 @@ async fn serve_media_inner(
             .header(header::CONTENT_TYPE, "image/png")
             .header(header::CONTENT_LENGTH, image.len())
             .header("ETag", preview_etag)
-            .header(
-                header::CACHE_CONTROL,
-                if is_public_approved { "private, max-age=0, must-revalidate" } else { "private, no-store, max-age=0" },
-            )
+            .header(header::CACHE_CONTROL, cache_control)
             .header("X-Content-Type-Options", "nosniff");
-        let body = if is_head { Body::empty() } else { Body::from(image) };
+        let body = if is_head {
+            Body::empty()
+        } else {
+            Body::from(image)
+        };
         return Ok(builder.body(body).unwrap());
     }
 
@@ -146,26 +184,35 @@ async fn serve_media_inner(
     } else {
         crate::formats::mime_by_extension(&actual_ext).to_string()
     };
-    let etag = format!("\"{}\"", sha256_hex(format!("{}{}", media.uuid, media.updated_at).as_bytes()));
-    if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+    let etag = format!(
+        "\"{}\"",
+        sha256_hex(format!("{}{}", media.uuid, media.updated_at).as_bytes())
+    );
+    if headers
+        .get("if-none-match")
+        .and_then(|v| v.to_str().ok())
+        .map(|h| etag_matches(h, &etag))
+        .unwrap_or(false)
+    {
         let mut resp = Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header("ETag", etag.clone())
-            .header(
-                header::CACHE_CONTROL,
-                if is_public_approved { "private, max-age=0, must-revalidate" } else { "private, no-store, max-age=0" },
-            )
+            .header(header::CACHE_CONTROL, cache_control)
             .header("X-Content-Type-Options", "nosniff")
             .body(Body::empty())
             .unwrap();
-        resp.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_str(&mime).unwrap());
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_str(&mime).unwrap(),
+        );
         return Ok(resp);
     }
 
     let size = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
     let range_header = headers.get("range").and_then(|v| v.to_str().ok());
     let if_range = headers.get("if-range").and_then(|v| v.to_str().ok());
-    let use_range = range_header.is_some() && (if_range.is_none() || if_range == Some(etag.as_str()));
+    let use_range =
+        range_header.is_some() && (if_range.is_none() || if_range == Some(etag.as_str()));
     let range_header = range_header.unwrap_or("");
 
     let mut content_range_416: Option<String> = None;
@@ -174,9 +221,7 @@ async fn serve_media_inner(
     let mut content_length = size;
 
     if use_range {
-        // ^bytes=(\d*)-(\d*)$
-        let re_range = regex::Regex::new(r"^bytes=(\d*)-(\d*)$").unwrap();
-        if let Some(caps) = re_range.captures(range_header) {
+        if let Some(caps) = RE_BYTE_RANGE.captures(range_header) {
             let start_s = caps.get(1).map(|c| c.as_str()).unwrap_or("");
             let end_s = caps.get(2).map(|c| c.as_str()).unwrap_or("");
             if start_s.is_empty() && end_s.is_empty() {
@@ -200,11 +245,19 @@ async fn serve_media_inner(
     }
 
     let mut builder = Response::builder()
-        .status(if content_range_416.is_some() { StatusCode::RANGE_NOT_SATISFIABLE } else { status })
+        .status(if content_range_416.is_some() {
+            StatusCode::RANGE_NOT_SATISFIABLE
+        } else {
+            status
+        })
         .header(header::CONTENT_TYPE, mime)
         .header(
             header::CACHE_CONTROL,
-            if is_public_approved { "private, max-age=0, must-revalidate" } else { "private, no-store, max-age=0" },
+            if is_public_approved {
+                "private, max-age=0, must-revalidate"
+            } else {
+                "private, no-store, max-age=0"
+            },
         )
         .header("X-Content-Type-Options", "nosniff")
         .header("Accept-Ranges", "bytes")
@@ -226,7 +279,10 @@ async fn serve_media_inner(
                 "Content-Disposition",
                 format!("attachment; filename=\"{}.svg\"", media.uuid),
             )
-            .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+            .header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+            );
     }
 
     if is_head {
@@ -245,7 +301,8 @@ async fn serve_media_inner(
                 return Err(ApiError::not_found("媒体文件不存在"));
             }
             let take_len = end - start + 1;
-            let reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> = Box::new(file.take(take_len));
+            let reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> =
+                Box::new(file.take(take_len));
             tokio_util::io::ReaderStream::new(reader)
         }
         None => {
@@ -274,22 +331,32 @@ fn compute_range(start_s: &str, end_s: &str, size: u64) -> (Option<u64>, Option<
         Some(size.saturating_sub(suffix))
     };
     let end = if !start_s.is_empty() && !end_s.is_empty() {
-        end_s.parse::<u64>().ok().map(|e| std::cmp::min(size.saturating_sub(1), e))
+        end_s
+            .parse::<u64>()
+            .ok()
+            .map(|e| std::cmp::min(size.saturating_sub(1), e))
     } else {
         size.checked_sub(1)
     };
     (start, end)
 }
 
-async fn get_or_build_tiff_preview(state: &Arc<AppState>, file_path: &std::path::Path, filename: &str) -> Result<Vec<u8>, ApiError> {
+async fn get_or_build_tiff_preview(
+    state: &Arc<AppState>,
+    file_path: &std::path::Path,
+    filename: &str,
+) -> Result<Vec<u8>, ApiError> {
     let cache_path = crate::imageproc::preview_cache_path(filename, &state.config.cache_dir());
     if cache_path.exists() {
-        return tokio::fs::read(&cache_path).await.map_err(|_| ApiError::internal("读取预览失败"));
+        return tokio::fs::read(&cache_path)
+            .await
+            .map_err(|_| ApiError::internal("读取预览失败"));
     }
-    {
+    // 原子抢占预览槽位与 inflight（RAII 守卫确保连接取消或报错时永不泄漏）
+    let Some(_preview_guard) = state.try_acquire_preview_slot(filename) else {
+        // 同文件正在构建则短等结果，否则返回 429
         let already_inflight = state.preview_inflight.lock().unwrap().contains(filename);
         if already_inflight {
-            // 等待 in-flight 构建（简化：轮询短等）
             for _ in 0..100 {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 if let Ok(data) = tokio::fs::read(&cache_path).await {
@@ -299,57 +366,51 @@ async fn get_or_build_tiff_preview(state: &Arc<AppState>, file_path: &std::path:
                     break;
                 }
             }
-            return match tokio::fs::read(&cache_path).await {
-                Ok(d) => Ok(d),
-                Err(_) => Err(ApiError::rate_limited("预览正在生成中，请稍后重试")),
-            };
+            return tokio::fs::read(&cache_path)
+                .await
+                .map_err(|_| ApiError::rate_limited("预览正在生成中，请稍后重试"));
         }
-    }
-    if state.preview_active.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
         return Err(ApiError::rate_limited("预览正在生成中，请稍后重试"));
-    }
-    state.preview_active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    state.preview_inflight.lock().unwrap().insert(filename.to_string());
-    let result = (|| async {
-        let buffer = {
-            let source = file_path.to_path_buf();
-            let _ = &source;
-            let built = tokio::task::spawn_blocking({
-                let source = file_path.to_path_buf();
-                move || {
-                    crate::imageproc::build_tiff_preview(&source)
-                        .or_else(|_| crate::imageproc::build_tiff_preview_via_magick(&source))
+    };
+
+    let built = tokio::task::spawn_blocking({
+        let source = file_path.to_path_buf();
+        move || {
+            crate::imageproc::build_tiff_preview(&source).or_else(|e| {
+                if e.message == "图片尺寸超出限制" {
+                    Err(e)
+                } else {
+                    crate::imageproc::build_tiff_preview_via_magick(&source)
                 }
             })
-            .await
-            .map_err(|_| ApiError::internal("预览生成失败"))?
-            .map_err(|e| {
-                crate::log_error!("[Media] TIFF 预览失败: {}", e);
-                ApiError::internal("预览生成失败")
-            })?;
-            // 写盘前复核源文件仍在
-            if !file_path.exists() {
-                return Ok(built);
-            }
-            let tmp_path = cache_path.with_extension(format!("preview.{}.{}.tmp", std::process::id(), crate::state::js_now()));
-            if let Err(e) = tokio::fs::write(&tmp_path, &built).await {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err(ApiError::internal(format!("预览写入失败: {}", e)));
-            }
-            if let Err(e) = tokio::fs::rename(&tmp_path, &cache_path).await {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err(ApiError::internal(format!("预览写入失败: {}", e)));
-            }
-            if !file_path.exists() {
-                let _ = tokio::fs::remove_file(&cache_path).await;
-            }
-            built
-        };
-        Ok::<Vec<u8>, ApiError>(buffer)
-    })()
-    .await;
-    state.preview_active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    state.preview_inflight.lock().unwrap().remove(filename);
-    result
-}
+        }
+    })
+    .await
+    .map_err(|_| ApiError::internal("预览生成失败"))?
+    .map_err(|e| {
+        crate::log_error!("[Media] TIFF 预览失败: {}", e);
+        ApiError::internal("预览生成失败")
+    })?;
 
+    // 写盘前复核源文件仍在
+    if !file_path.exists() {
+        return Ok(built);
+    }
+    let tmp_path = cache_path.with_extension(format!(
+        "preview.{}.{}.tmp",
+        std::process::id(),
+        crate::state::js_now()
+    ));
+    if let Err(e) = tokio::fs::write(&tmp_path, &built).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(ApiError::internal(format!("预览写入失败: {}", e)));
+    }
+    if let Err(e) = tokio::fs::rename(&tmp_path, &cache_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(ApiError::internal(format!("预览写入失败: {}", e)));
+    }
+    if !file_path.exists() {
+        let _ = tokio::fs::remove_file(&cache_path).await;
+    }
+    Ok(built)
+}

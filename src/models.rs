@@ -32,14 +32,14 @@ impl User {
             "lastLoginAt": self.last_login_at.clone(),
         })
     }
-
-    pub fn is_admin(&self) -> bool {
-        normalize_user_role(&self.role) == "admin"
-    }
 }
 
 pub fn normalize_user_role(role: &str) -> String {
-    if role == "admin" { "admin".to_string() } else { "user".to_string() }
+    if role == "admin" {
+        "admin".to_string()
+    } else {
+        "user".to_string()
+    }
 }
 
 /// media 集合（NeDB 集合名 images）文档。
@@ -96,7 +96,11 @@ impl Media {
         if !self.visibility.is_empty() {
             return self.visibility.clone();
         }
-        if self.uploaded_by_type == "public" { "public".to_string() } else { "private".to_string() }
+        if self.uploaded_by_type == "public" {
+            "public".to_string()
+        } else {
+            "private".to_string()
+        }
     }
 
     pub fn owner_name_norm(&self) -> String {
@@ -113,7 +117,11 @@ impl Media {
         if !self.owner_role.is_empty() {
             return self.owner_role.clone();
         }
-        if self.owner_id.is_some() { "user".to_string() } else { "anonymous".to_string() }
+        if self.owner_id.is_some() {
+            "user".to_string()
+        } else {
+            "anonymous".to_string()
+        }
     }
 
     pub fn uploaded_by_type_norm(&self) -> String {
@@ -128,8 +136,16 @@ impl Media {
     pub fn presentation(&self) -> (String, String, String) {
         let ext = crate::formats::normalize_extension(&self.format);
         let url = format!("/i/{}.{}", self.uuid, ext);
-        let cover = if !self.cover_url.is_empty() { self.cover_url.clone() } else { url.clone() };
-        let poster = if !self.poster.is_empty() { self.poster.clone() } else { String::new() };
+        let cover = if !self.cover_url.is_empty() {
+            self.cover_url.clone()
+        } else {
+            url.clone()
+        };
+        let poster = if !self.poster.is_empty() {
+            self.poster.clone()
+        } else {
+            String::new()
+        };
         (url, cover, poster)
     }
 

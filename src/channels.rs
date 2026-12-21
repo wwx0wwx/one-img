@@ -13,10 +13,30 @@ const TELEGRAM_TIMEOUT_MS: u64 = 15000;
 
 /// encodeURIComponent 等价的 ASCII 集（保留 A-Za-z0-9 - _ . ! ~ * ' ( )）。
 const ENCODE_COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
-    .add(b' ').add(b'"').add(b'#').add(b'%').add(b'<').add(b'>')
-    .add(b'`').add(b'?').add(b'{').add(b'}').add(b'\\').add(b'^')
-    .add(b'|').add(b'$').add(b'&').add(b'+').add(b',').add(b'/')
-    .add(b':').add(b';').add(b'=').add(b'@').add(b'[').add(b']');
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'`')
+    .add(b'?')
+    .add(b'{')
+    .add(b'}')
+    .add(b'\\')
+    .add(b'^')
+    .add(b'|')
+    .add(b'$')
+    .add(b'&')
+    .add(b'+')
+    .add(b',')
+    .add(b'/')
+    .add(b':')
+    .add(b';')
+    .add(b'=')
+    .add(b'@')
+    .add(b'[')
+    .add(b']');
 
 pub fn encode_uri_component(s: &str) -> String {
     percent_encoding::utf8_percent_encode(s, ENCODE_COMPONENT).to_string()
@@ -62,7 +82,9 @@ fn interpolate_json(value: &Value, variables: &Value) -> Value {
                 Value::String(interpolate_text(s, variables, false))
             }
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(|v| interpolate_json(v, variables)).collect()),
+        Value::Array(arr) => {
+            Value::Array(arr.iter().map(|v| interpolate_json(v, variables)).collect())
+        }
         Value::Object(obj) => Value::Object(
             obj.iter()
                 .map(|(k, v)| (k.clone(), interpolate_json(v, variables)))
@@ -75,7 +97,9 @@ fn interpolate_json(value: &Value, variables: &Value) -> Value {
 /// replaceTemplateVariables：非 form 时尝试 JSON 解析 + reviver（结果重新序列化），
 /// 解析失败退回原文插值；form 时整段插值并 encodeURIComponent。
 pub fn replace_template_variables(template: &str, variables: &Value, content_type: &str) -> String {
-    let is_form = content_type.to_lowercase().contains("application/x-www-form-urlencoded");
+    let is_form = content_type
+        .to_lowercase()
+        .contains("application/x-www-form-urlencoded");
     if !is_form {
         match serde_json::from_str::<Value>(template) {
             Ok(parsed) => {
@@ -103,7 +127,8 @@ pub fn escape_html_text(v: &Value) -> String {
 pub fn escape_markdown(text: &str) -> String {
     static RE: once_cell::sync::Lazy<regex::Regex> =
         once_cell::sync::Lazy::new(|| regex::Regex::new(r"([\\_*`\[\]()])").unwrap());
-    RE.replace_all(text, |c: &regex::Captures| format!("\\{}", &c[1])).to_string()
+    RE.replace_all(text, |c: &regex::Captures| format!("\\{}", &c[1]))
+        .to_string()
 }
 
 /// 邮件 HTML 骨架（template.js generateEmailTemplate 原文对等）。
@@ -196,7 +221,12 @@ pub fn is_valid_image_url(url: Option<&str>) -> bool {
 // ============ 编排：send / test ============
 
 /// sendNotification 的通道分发（调用方 fire-and-forget spawn）。返回 {success,...}。
-pub async fn dispatch(state: &Arc<AppState>, config: &Value, method: &str, payload: &Value) -> Value {
+pub async fn dispatch(
+    state: &Arc<AppState>,
+    config: &Value,
+    method: &str,
+    payload: &Value,
+) -> Value {
     match method {
         "webhook" => webhook_send(config, payload).await,
         "telegram" => telegram_send(state, config, payload).await,
@@ -222,7 +252,10 @@ pub async fn channel_test(state: &Arc<AppState>, method: &str, channel_config: &
 const DEFAULT_TEST_BODY_TEMPLATE: &str = "{\n  \"type\": \"{{type}}\",\n  \"title\": \"{{title}}\",\n  \"message\": \"{{message}}\",\n  \"timestamp\": \"{{timestamp}}\",\n  \"data\": \"{{data}}\"\n}";
 const FORBIDDEN_HEADERS: [&str; 4] = ["host", "content-length", "transfer-encoding", "connection"];
 
-async fn post_webhook(webhook_config: &Value, body: Option<String>) -> Result<crate::netguard::PinnedResponse, String> {
+async fn post_webhook(
+    webhook_config: &Value,
+    body: Option<String>,
+) -> Result<crate::netguard::PinnedResponse, String> {
     let method = match webhook_config.get("method").and_then(|v| v.as_str()) {
         Some(m) if !m.is_empty() => m.to_uppercase(),
         _ => "POST".to_string(),
@@ -237,13 +270,25 @@ async fn post_webhook(webhook_config: &Value, body: Option<String>) -> Result<cr
     )];
     if let Some(custom) = webhook_config.get("headers").and_then(|h| h.as_object()) {
         for (k, v) in custom {
-            if !FORBIDDEN_HEADERS.contains(&k.to_lowercase().as_str()) {
-                headers.push((k.clone(), js_string(v)));
+            let lower = k.to_lowercase();
+            if FORBIDDEN_HEADERS.contains(&lower.as_str()) {
+                continue;
             }
+            if lower == "content-type" {
+                headers.retain(|(hk, _)| !hk.eq_ignore_ascii_case("content-type"));
+            }
+            headers.push((k.clone(), js_string(v)));
         }
     }
-    let send_body = if method == "GET" || method == "HEAD" { None } else { body };
-    let raw_url = webhook_config.get("url").map(|v| v.as_str().unwrap_or("")).unwrap_or("");
+    let send_body = if method == "GET" || method == "HEAD" {
+        None
+    } else {
+        body
+    };
+    let raw_url = webhook_config
+        .get("url")
+        .map(|v| v.as_str().unwrap_or(""))
+        .unwrap_or("");
     let response = crate::netguard::pinned_fetch(
         raw_url,
         &method,
@@ -267,7 +312,12 @@ async fn post_webhook(webhook_config: &Value, body: Option<String>) -> Result<cr
 
 async fn webhook_send(config: &Value, payload: &Value) -> Value {
     let webhook = &config["webhook"];
-    if webhook.get("url").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+    if webhook
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .is_empty()
+    {
         crate::log_warn!("[Notification] Webhook URL 未配置");
         return json!({ "success": false, "error": "Webhook URL 未配置" });
     }
@@ -282,9 +332,15 @@ async fn webhook_send(config: &Value, payload: &Value) -> Value {
             .unwrap_or_else(|| json!(crate::utils::iso_now())),
         "data": payload.get("data").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({})),
     });
-    let content_type = webhook.get("contentType").and_then(|v| v.as_str()).unwrap_or("application/json");
+    let content_type = webhook
+        .get("contentType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("application/json");
     let body = replace_template_variables(
-        webhook.get("bodyTemplate").and_then(|v| v.as_str()).unwrap_or(""),
+        webhook
+            .get("bodyTemplate")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
         &variables,
         content_type,
     );
@@ -316,7 +372,10 @@ async fn webhook_test(webhook_config: &Value) -> Value {
         "timestamp": crate::utils::iso_now(),
         "data": { "test": true },
     });
-    let content_type = webhook_config.get("contentType").and_then(|v| v.as_str()).unwrap_or("application/json");
+    let content_type = webhook_config
+        .get("contentType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("application/json");
     let body = replace_template_variables(
         webhook_config
             .get("bodyTemplate")
@@ -327,14 +386,20 @@ async fn webhook_test(webhook_config: &Value) -> Value {
     );
     match post_webhook(webhook_config, Some(body)).await {
         Ok(_) => json!({ "success": true, "message": "测试通知发送成功" }),
-        Err(message) => json!({ "success": false, "error": format!("Webhook 请求失败: {}", message) }),
+        Err(message) => {
+            json!({ "success": false, "error": format!("Webhook 请求失败: {}", message) })
+        }
     }
 }
 
 // ============ Telegram ============
 
 fn telegram_api_base(state: &AppState) -> String {
-    state.config.telegram_api_url.trim_end_matches('/').to_string()
+    state
+        .config
+        .telegram_api_url
+        .trim_end_matches('/')
+        .to_string()
 }
 
 async fn call_telegram(
@@ -344,7 +409,12 @@ async fn call_telegram(
     json_body: Option<Value>,
     form: Option<(String, Vec<u8>)>,
 ) -> Result<Value, String> {
-    let url = format!("{}/bot{}/{}", telegram_api_base(state), encode_uri_component(token), method);
+    let url = format!(
+        "{}/bot{}/{}",
+        telegram_api_base(state),
+        encode_uri_component(token),
+        method
+    );
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(TELEGRAM_TIMEOUT_MS))
         .no_proxy()
@@ -356,7 +426,10 @@ async fn call_telegram(
     } else if let Some((boundary, form)) = form {
         // multipart：boundary 必须在 Content-Type 声明（Node FormData 自动携带）
         req = req
-            .header("Content-Type", format!("multipart/form-data; boundary={}", boundary))
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={}", boundary),
+            )
             .body(form);
     }
     let resp = req.send().await.map_err(|e| e.to_string())?;
@@ -376,7 +449,12 @@ fn build_telegram_message(payload: &Value, include_image_url: bool) -> String {
     let mut message = format!(
         "*{}*\n{}",
         escape_markdown(payload.get("title").and_then(|v| v.as_str()).unwrap_or("")),
-        escape_markdown(payload.get("message").and_then(|v| v.as_str()).unwrap_or(""))
+        escape_markdown(
+            payload
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+        )
     );
     if let Some(data) = payload.get("data").and_then(|d| d.as_object()) {
         if !data.is_empty() {
@@ -414,7 +492,10 @@ async fn send_text_fallback(
 ) -> Result<(), String> {
     let mut fallback_message = build_telegram_message(payload, true);
     if has_valid_image_url {
-        let safe_url = image_url.unwrap_or("").replace('(', "%28").replace(')', "%29");
+        let safe_url = image_url
+            .unwrap_or("")
+            .replace('(', "%28")
+            .replace(')', "%29");
         fallback_message.push_str(&format!("\n\n🔗 [查看媒体]({})", safe_url));
     }
     call_telegram(
@@ -436,16 +517,28 @@ async fn send_text_fallback(
 async fn telegram_send(state: &Arc<AppState>, config: &Value, payload: &Value) -> Value {
     let telegram = &config["telegram"];
     let token = telegram.get("token").and_then(|v| v.as_str()).unwrap_or("");
-    let chat_id = telegram.get("chatId").and_then(|v| v.as_str()).unwrap_or("");
+    let chat_id = telegram
+        .get("chatId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     if token.is_empty() || chat_id.is_empty() {
         crate::log_warn!("[Notification] Telegram Token 或 Chat ID 未配置");
         return json!({ "success": false, "error": "Telegram Token 或 Chat ID 未配置" });
     }
-    crate::log_info!("[Notification] Telegram 通知预发送: {}", payload.get("title").and_then(|v| v.as_str()).unwrap_or(""));
+    crate::log_info!(
+        "[Notification] Telegram 通知预发送: {}",
+        payload.get("title").and_then(|v| v.as_str()).unwrap_or("")
+    );
 
-    let image_url = payload["data"]["url"].as_str().or_else(|| payload["data"]["imageUrl"].as_str());
+    let image_url = payload["data"]["url"]
+        .as_str()
+        .or_else(|| payload["data"]["imageUrl"].as_str());
     let has_valid_image_url = is_valid_image_url(image_url);
-    let local_filename = payload["data"].get("filename").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let local_filename = payload["data"]
+        .get("filename")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let format = payload["data"]
         .get("format")
         .and_then(|v| v.as_str())
@@ -465,7 +558,11 @@ async fn telegram_send(state: &Arc<AppState>, config: &Value, payload: &Value) -
         read_local_media(state, &local_filename).await
     } else if !local_filename.is_empty()
         && is_video
-        && payload["data"].get("size").and_then(|v| v.as_i64()).unwrap_or(0) <= 20 * 1024 * 1024
+        && payload["data"]
+            .get("size")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            <= 20 * 1024 * 1024
     {
         read_local_media(state, &local_filename).await
     } else {
@@ -483,7 +580,11 @@ async fn telegram_send(state: &Arc<AppState>, config: &Value, payload: &Value) -
             ("parse_mode", "Markdown".to_string()),
         ] {
             form.extend_from_slice(
-                format!("--{}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n", boundary, name, value).as_bytes(),
+                format!(
+                    "--{}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n",
+                    boundary, name, value
+                )
+                .as_bytes(),
             );
         }
         form.extend_from_slice(
@@ -510,8 +611,19 @@ async fn telegram_send(state: &Arc<AppState>, config: &Value, payload: &Value) -
         {
             Ok(_) => Ok(()),
             Err(media_error) => {
-                crate::log_warn!("[Notification] Telegram 媒体发送失败，回退文本: {}", media_error);
-                send_text_fallback(state, token, chat_id, payload, image_url, has_valid_image_url).await
+                crate::log_warn!(
+                    "[Notification] Telegram 媒体发送失败，回退文本: {}",
+                    media_error
+                );
+                send_text_fallback(
+                    state,
+                    token,
+                    chat_id,
+                    payload,
+                    image_url,
+                    has_valid_image_url,
+                )
+                .await
             }
         }
     } else if has_valid_image_url {
@@ -534,7 +646,10 @@ async fn telegram_send(state: &Arc<AppState>, config: &Value, payload: &Value) -
 
     match result {
         Ok(_) => {
-            crate::log_info!("[Notification] Telegram 通知发送成功: {}", payload.get("title").and_then(|v| v.as_str()).unwrap_or(""));
+            crate::log_info!(
+                "[Notification] Telegram 通知发送成功: {}",
+                payload.get("title").and_then(|v| v.as_str()).unwrap_or("")
+            );
             json!({ "success": true })
         }
         Err(e) => {
@@ -545,8 +660,14 @@ async fn telegram_send(state: &Arc<AppState>, config: &Value, payload: &Value) -
 }
 
 async fn telegram_test(state: &Arc<AppState>, telegram_config: &Value) -> Value {
-    let token = telegram_config.get("token").and_then(|v| v.as_str()).unwrap_or("");
-    let chat_id = telegram_config.get("chatId").and_then(|v| v.as_str()).unwrap_or("");
+    let token = telegram_config
+        .get("token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let chat_id = telegram_config
+        .get("chatId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     if token.is_empty() || chat_id.is_empty() {
         return json!({ "success": false, "error": "请提供 Token 和 Chat ID" });
     }
@@ -603,7 +724,9 @@ fn service_preset(name: &str) -> Option<(&'static str, u16, bool)> {
 }
 
 fn build_email_html(payload: &Value) -> String {
-    let image_url = payload["data"]["url"].as_str().or_else(|| payload["data"]["imageUrl"].as_str());
+    let image_url = payload["data"]["url"]
+        .as_str()
+        .or_else(|| payload["data"]["imageUrl"].as_str());
     let has_valid_image_url = is_valid_image_url(image_url);
 
     let mut html_content = format!(
@@ -644,13 +767,25 @@ fn build_email_html(payload: &Value) -> String {
 
 /// createTransporter：host 优先（端口缺省 secure?465:587），否则按 service 预设。
 fn email_transport(email: &Value) -> Result<(String, u16, bool), String> {
-    if let Some(host) = email.get("host").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-        let secure = email.get("secure").and_then(|v| v.as_bool()).unwrap_or(false);
+    if let Some(host) = email
+        .get("host")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        let secure = email
+            .get("secure")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let port = email
             .get("port")
             .and_then(|v| v.as_str())
             .and_then(|s| s.trim().parse::<u16>().ok())
-            .or_else(|| email.get("port").and_then(|v| v.as_i64()).and_then(|n| u16::try_from(n).ok()))
+            .or_else(|| {
+                email
+                    .get("port")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|n| u16::try_from(n).ok())
+            })
             .unwrap_or(if secure { 465 } else { 587 });
         return Ok((host.to_string(), port, secure));
     }
@@ -666,8 +801,16 @@ async fn smtp_send(email: &Value, subject: &str, html: &str) -> Result<(), Strin
     use lettre::transport::smtp::authentication::Credentials;
     use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
-    let user = email.get("user").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let pass = email.get("pass").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let user = email
+        .get("user")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let pass = email
+        .get("pass")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let to = email
         .get("to")
         .and_then(|v| v.as_str())
@@ -688,31 +831,71 @@ async fn smtp_send(email: &Value, subject: &str, html: &str) -> Result<(), Strin
         .build();
 
     let message = Message::builder()
-        .from(user.parse::<lettre::message::Mailbox>().map_err(|e| e.to_string())?)
-        .to(to.parse::<lettre::message::Mailbox>().map_err(|e| e.to_string())?)
+        .from(
+            user.parse::<lettre::message::Mailbox>()
+                .map_err(|e| e.to_string())?,
+        )
+        .to(to
+            .parse::<lettre::message::Mailbox>()
+            .map_err(|e| e.to_string())?)
         .subject(subject)
         .header(ContentType::TEXT_HTML)
         .body(html.to_string())
         .map_err(|e| e.to_string())?;
 
-    mailer.send(message).await.map_err(|e| e.to_string()).map(|_| ())
+    mailer
+        .send(message)
+        .await
+        .map_err(|e| e.to_string())
+        .map(|_| ())
 }
 
 async fn email_send(config: &Value, payload: &Value) -> Value {
     let email = &config["email"];
-    let missing = (email.get("service").and_then(|v| v.as_str()).unwrap_or("").is_empty()
-        && email.get("host").and_then(|v| v.as_str()).unwrap_or("").is_empty())
-        || email.get("user").and_then(|v| v.as_str()).unwrap_or("").is_empty()
-        || email.get("pass").and_then(|v| v.as_str()).unwrap_or("").is_empty();
+    let missing = (email
+        .get("service")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .is_empty()
+        && email
+            .get("host")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .is_empty())
+        || email
+            .get("user")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .is_empty()
+        || email
+            .get("pass")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .is_empty();
     if missing {
         crate::log_warn!("[Notification] Email 配置不完整");
         return json!({ "success": false, "error": "Email 配置不完整（需要 service 或 host，以及 user、pass）" });
     }
-    crate::log_info!("[Notification] 邮件通知预发送: {}", payload.get("title").and_then(|v| v.as_str()).unwrap_or(""));
-    let subject = format!("[OneImg] {}", payload.get("title").and_then(|v| v.as_str()).unwrap_or(""));
-    match smtp_send(email, &subject, &generate_email_template(&build_email_html(payload))).await {
+    crate::log_info!(
+        "[Notification] 邮件通知预发送: {}",
+        payload.get("title").and_then(|v| v.as_str()).unwrap_or("")
+    );
+    let subject = format!(
+        "[OneImg] {}",
+        payload.get("title").and_then(|v| v.as_str()).unwrap_or("")
+    );
+    match smtp_send(
+        email,
+        &subject,
+        &generate_email_template(&build_email_html(payload)),
+    )
+    .await
+    {
         Ok(_) => {
-            crate::log_info!("[Notification] 邮件通知发送成功: {}", payload.get("title").and_then(|v| v.as_str()).unwrap_or(""));
+            crate::log_info!(
+                "[Notification] 邮件通知发送成功: {}",
+                payload.get("title").and_then(|v| v.as_str()).unwrap_or("")
+            );
             json!({ "success": true })
         }
         Err(e) => {
@@ -724,10 +907,26 @@ async fn email_send(config: &Value, payload: &Value) -> Value {
 
 async fn email_test(email_config: &Value) -> Value {
     let email = email_config;
-    let missing = (email.get("service").and_then(|v| v.as_str()).unwrap_or("").is_empty()
-        && email.get("host").and_then(|v| v.as_str()).unwrap_or("").is_empty())
-        || email.get("user").and_then(|v| v.as_str()).unwrap_or("").is_empty()
-        || email.get("pass").and_then(|v| v.as_str()).unwrap_or("").is_empty();
+    let missing = (email
+        .get("service")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .is_empty()
+        && email
+            .get("host")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .is_empty())
+        || email
+            .get("user")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .is_empty()
+        || email
+            .get("pass")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .is_empty();
     if missing {
         return json!({ "success": false, "error": "请提供完整的邮件配置（service 或 host，以及 user、pass）" });
     }
@@ -735,7 +934,13 @@ async fn email_test(email_config: &Value) -> Value {
         "\n      <div class=\"header\">\n        <h1>测试通知</h1>\n      </div>\n      <div class=\"content\">\n        <p>这是一条测试通知，用于验证邮件配置是否正确。</p>\n        <div class=\"info-item\">\n          <span class=\"info-label\">发送时间:</span>\n          <span class=\"info-value\">{}</span>\n        </div>\n      </div>\n    ",
         crate::utils::iso_now()
     );
-    match smtp_send(email, "[OneImg] 测试通知", &generate_email_template(&html_content)).await {
+    match smtp_send(
+        email,
+        "[OneImg] 测试通知",
+        &generate_email_template(&html_content),
+    )
+    .await
+    {
         Ok(_) => json!({ "success": true, "message": "测试通知发送成功" }),
         Err(e) => {
             crate::log_error!("[Notification] Email 测试失败: {}", e);
@@ -779,24 +984,40 @@ async fn post_serverchan(send_key: &str, params: String) -> Result<Value, String
 fn escape_md(v: &Value) -> String {
     static RE: once_cell::sync::Lazy<regex::Regex> =
         once_cell::sync::Lazy::new(|| regex::Regex::new(r"([\\_*`\[\]()])").unwrap());
-    RE.replace_all(&js_string(v), |c: &regex::Captures| format!("\\{}", &c[1])).to_string()
+    RE.replace_all(&js_string(v), |c: &regex::Captures| format!("\\{}", &c[1]))
+        .to_string()
 }
 
 async fn serverchan_send(config: &Value, payload: &Value) -> Value {
     let serverchan = &config["serverchan"];
-    let send_key = serverchan.get("sendKey").and_then(|v| v.as_str()).unwrap_or("");
+    let send_key = serverchan
+        .get("sendKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     if send_key.is_empty() {
         crate::log_warn!("[Notification] Server酱 SendKey 未配置");
         return json!({ "success": false, "error": "Server酱 SendKey 未配置" });
     }
-    crate::log_info!("[Notification] Server酱通知预发送: {}", payload.get("title").and_then(|v| v.as_str()).unwrap_or(""));
+    crate::log_info!(
+        "[Notification] Server酱通知预发送: {}",
+        payload.get("title").and_then(|v| v.as_str()).unwrap_or("")
+    );
 
-    let image_url = payload["data"]["url"].as_str().or_else(|| payload["data"]["imageUrl"].as_str());
+    let image_url = payload["data"]["url"]
+        .as_str()
+        .or_else(|| payload["data"]["imageUrl"].as_str());
     let has_valid_image_url = is_valid_image_url(image_url);
 
-    let mut parts = vec![escape_md(&payload.get("message").cloned().unwrap_or(Value::Null))];
-    if has_valid_image_url && payload["data"].get("uploaderType").and_then(|v| v.as_str()) != Some("video") {
-        let safe_url = image_url.unwrap_or("").replace('(', "%28").replace(')', "%29");
+    let mut parts = vec![escape_md(
+        &payload.get("message").cloned().unwrap_or(Value::Null),
+    )];
+    if has_valid_image_url
+        && payload["data"].get("uploaderType").and_then(|v| v.as_str()) != Some("video")
+    {
+        let safe_url = image_url
+            .unwrap_or("")
+            .replace('(', "%28")
+            .replace(')', "%29");
         parts.push(format!("![图片预览]({})", safe_url));
     }
     if let Some(data) = payload.get("data").and_then(|d| d.as_object()) {
@@ -806,18 +1027,28 @@ async fn serverchan_send(config: &Value, payload: &Value) -> Value {
                 if key == "url" || key == "imageUrl" {
                     continue;
                 }
-                lines.push(format!("- **{}**: {}", escape_md(&json!(key)), escape_md(value)));
+                lines.push(format!(
+                    "- **{}**: {}",
+                    escape_md(&json!(key)),
+                    escape_md(value)
+                ));
             }
             parts.push(lines.join("\n"));
         }
     }
     let params = form_urlencoded::Serializer::new(String::new())
-        .append_pair("text", &escape_md(&payload.get("title").cloned().unwrap_or(Value::Null)))
+        .append_pair(
+            "text",
+            &escape_md(&payload.get("title").cloned().unwrap_or(Value::Null)),
+        )
         .append_pair("desp", &parts.join("\n\n"))
         .finish();
     match post_serverchan(send_key, params).await {
         Ok(_) => {
-            crate::log_info!("[Notification] Server酱通知发送成功: {}", payload.get("title").and_then(|v| v.as_str()).unwrap_or(""));
+            crate::log_info!(
+                "[Notification] Server酱通知发送成功: {}",
+                payload.get("title").and_then(|v| v.as_str()).unwrap_or("")
+            );
             json!({ "success": true })
         }
         Err(e) => {
@@ -828,7 +1059,10 @@ async fn serverchan_send(config: &Value, payload: &Value) -> Value {
 }
 
 async fn serverchan_test(serverchan_config: &Value) -> Value {
-    let send_key = serverchan_config.get("sendKey").and_then(|v| v.as_str()).unwrap_or("");
+    let send_key = serverchan_config
+        .get("sendKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     if send_key.is_empty() {
         return json!({ "success": false, "error": "请提供 Server酱 SendKey" });
     }
@@ -889,7 +1123,8 @@ mod tests {
             "data": { "a": 1 }
         });
         let template = "type={{type}}&title={{title}}&data={{data}}&raw={{undefined}}";
-        let out = replace_template_variables(template, &variables, "application/x-www-form-urlencoded");
+        let out =
+            replace_template_variables(template, &variables, "application/x-www-form-urlencoded");
         assert!(out.contains("type=login"));
         assert!(out.contains(&format!("title={}", encode_uri_component("标 题&=/+值"))));
         // 未定义变量保留原文（replace 回调返回 raw，不编码）
@@ -901,7 +1136,11 @@ mod tests {
     #[test]
     fn test_replace_template_non_json_fallback() {
         let variables = json!({ "title": "T", "data": { "k": "v" } });
-        let out = replace_template_variables("plain {{title}} and {{data}}", &variables, "application/json");
+        let out = replace_template_variables(
+            "plain {{title}} and {{data}}",
+            &variables,
+            "application/json",
+        );
         assert_eq!(out, "plain T and {\"k\":\"v\"}");
     }
 

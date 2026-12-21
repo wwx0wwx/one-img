@@ -49,7 +49,12 @@ pub async fn list(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/apikeys"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/apikeys"),
+        Some(addr),
+    );
     let result = (|| async {
         crate::auth::require_admin(&state, &headers, "/api/apikeys")?;
         let mut keys = state.db.list_apikeys();
@@ -66,14 +71,22 @@ pub async fn create(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/apikeys"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/apikeys"),
+        Some(addr),
+    );
     let result = create_inner(&state, &headers, body).await;
     respond(result, &req.url)
 }
 
 async fn create_inner(state: &Arc<AppState>, headers: &HeaderMap, body: axum::body::Body) -> Api {
     crate::auth::require_admin(state, headers, "/api/apikeys")?;
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
     if body.is_null() || !body.is_object() || body.is_array() {
         return Err(ApiError::bad_request("请求体格式错误"));
@@ -150,19 +163,32 @@ pub async fn update(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/apikeys/:id"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/apikeys/:id"),
+        Some(addr),
+    );
     let result = update_inner(&state, &headers, &id, body).await;
     respond(result, &req.url)
 }
 
-async fn update_inner(state: &Arc<AppState>, headers: &HeaderMap, id: &str, body: axum::body::Body) -> Api {
+async fn update_inner(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    id: &str,
+    body: axum::body::Body,
+) -> Api {
     crate::auth::require_admin(state, headers, "/api/apikeys/:id")?;
-    let api_key = state
+    let _api_key = state
         .db
         .find_apikey_by_id(id)
         .ok_or_else(|| ApiError::not_found("API Key 不存在"))?;
 
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
     if body.is_null() || !body.is_object() || body.is_array() {
         return Err(ApiError::bad_request("请求体格式错误"));
@@ -222,8 +248,15 @@ async fn update_inner(state: &Arc<AppState>, headers: &HeaderMap, id: &str, body
         }
     }
 
-    let regenerate = body.get("regenerate").map(|v| v == &json!(true)).unwrap_or(false)
-        || body.get("regenerate").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
+    let regenerate = body
+        .get("regenerate")
+        .map(|v| v == &json!(true))
+        .unwrap_or(false)
+        || body
+            .get("regenerate")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
     let new_key = if regenerate {
         let k = generate_api_key();
         key_set = Some(hash_api_key(&k));
@@ -282,7 +315,12 @@ pub async fn delete(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/apikeys/:id"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/apikeys/:id"),
+        Some(addr),
+    );
     let result = (|| async {
         crate::auth::require_admin(&state, &headers, "/api/apikeys/:id")?;
         let api_key = state

@@ -38,7 +38,11 @@ fn timed_out() -> ApiError {
 }
 
 /// media.js parseFormData 对等。
-pub async fn parse_form_data(body: Body, headers: &HeaderMap, limit: usize) -> Result<FormData, ApiError> {
+pub async fn parse_form_data(
+    body: Body,
+    headers: &HeaderMap,
+    limit: usize,
+) -> Result<FormData, ApiError> {
     let max_bytes = limit.min(100 * 1024 * 1024);
     if let Some(len) = crate::body::content_length(headers) {
         if len > (max_bytes as u64) + 65536 {
@@ -49,9 +53,23 @@ pub async fn parse_form_data(body: Body, headers: &HeaderMap, limit: usize) -> R
     }
 
     // 总接收量帽（对应 req.on('data') received 计数）
-    let bytes = crate::body::read_bytes(body, headers, max_bytes + 65536, Some(30_000), Some(UPLOAD_TIMEOUT_MS))
-        .await
-        .map_err(|e| if e.message == "__BODY_TOO_LARGE__" { too_big() } else if e.message == "上传超时，请重试" { timed_out() } else { e })?;
+    let bytes = crate::body::read_bytes(
+        body,
+        headers,
+        max_bytes + 65536,
+        Some(30_000),
+        Some(UPLOAD_TIMEOUT_MS),
+    )
+    .await
+    .map_err(|e| {
+        if e.message == "__BODY_TOO_LARGE__" {
+            too_big()
+        } else if e.message == "上传超时，请重试" {
+            timed_out()
+        } else {
+            e
+        }
+    })?;
 
     let content_type = headers
         .get("content-type")
@@ -63,16 +81,18 @@ pub async fn parse_form_data(body: Body, headers: &HeaderMap, limit: usize) -> R
 }
 
 fn extract_boundary(content_type: &str) -> Option<String> {
-    let lower = content_type.to_lowercase();
-    if !lower.starts_with("multipart/form-data") {
+    let first = content_type.split(';').next().unwrap_or("").trim();
+    if !first.eq_ignore_ascii_case("multipart/form-data") {
         return None;
     }
-    for part in content_type.split(';') {
+    for part in content_type.split(';').skip(1) {
         let part = part.trim();
-        if let Some(value) = part.strip_prefix("boundary=") {
-            let value = value.trim().trim_matches('"');
-            if !value.is_empty() {
-                return Some(value.to_string());
+        if let Some((k, v)) = part.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("boundary") {
+                let value = v.trim().trim_matches('"');
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
             }
         }
     }
@@ -199,35 +219,142 @@ fn find_header_end(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
     }
 }
 
+/// 解析 Content-Disposition 参数：参数名大小写无关匹配，参数值原样保留大小写；
+/// 正确处理引号内分号/转义字符以及 RFC 5987 `filename*=UTF-8''...` 编码。
 fn parse_content_disposition(header_block: &[u8]) -> (String, Option<String>) {
-    let text = String::from_utf8_lossy(header_block).to_lowercase();
+    let text = String::from_utf8_lossy(header_block);
+    let mut cd_value = None;
+    for line in text.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if let Some((hdr, val)) = line.split_once(':') {
+            if hdr.trim().eq_ignore_ascii_case("content-disposition") {
+                cd_value = Some(val.trim());
+                break;
+            }
+        }
+    }
+    let Some(cd) = cd_value else {
+        return (String::new(), None);
+    };
+
     let mut name = String::new();
     let mut filename: Option<String> = None;
-    // 小写化后找 name= / filename=（值可能带引号；此处取到分号/行尾）
-    if let Some(idx) = text.find("name=\"") {
-        let rest = &text[idx + 6..];
-        if let Some(end) = rest.find('"') {
-            name = rest[..end].to_string();
+    let mut filename_ext: Option<String> = None;
+
+    for (k, v) in parse_header_params(cd) {
+        if k.eq_ignore_ascii_case("name") {
+            name = v;
+        } else if k.eq_ignore_ascii_case("filename*") {
+            if let Some(decoded) = decode_rfc5987_value(&v) {
+                filename_ext = Some(decoded);
+            }
+        } else if k.eq_ignore_ascii_case("filename") {
+            filename = Some(v);
         }
-    } else if let Some(idx) = text.find("name=") {
-        let rest = &text[idx + 5..];
-        let end = rest.find(';').unwrap_or(rest.len());
-        name = rest[..end].trim().to_string();
     }
-    if let Some(idx) = text.find("filename=\"") {
-        let rest = &text[idx + 10..];
-        if let Some(end) = rest.find('"') {
-            filename = Some(rest[..end].to_string());
+    (name, filename_ext.or(filename))
+}
+
+/// 按分号切分 Content-Disposition 参数（感知引号与反斜杠转义，保留值原始大小写）。
+fn parse_header_params(input: &str) -> Vec<(String, String)> {
+    let mut params = Vec::new();
+    let mut chars = input.chars().peekable();
+    // 跳过首个 disposition-type（如 form-data）
+    while let Some(&c) = chars.peek() {
+        chars.next();
+        if c == ';' {
+            break;
         }
-    } else if let Some(idx) = text.find("filename=") {
-        let rest = &text[idx + 9..];
-        let end = rest.find(';').unwrap_or(rest.len());
-        let raw = rest[..end].trim().trim_matches('"');
-        // 无 filename 属性与空 filename 的区分：busboy 以属性存在与否判断；
-        // "filename=" 空值也视为文件
-        filename = Some(raw.to_string());
     }
-    (name, filename)
+    while chars.peek().is_some() {
+        // 跳过前导空白和多余分号
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_whitespace() || c == ';' {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let mut key = String::new();
+        while let Some(&c) = chars.peek() {
+            if c == '=' || c == ';' {
+                break;
+            }
+            key.push(c);
+            chars.next();
+        }
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            if chars.peek() == Some(&';') {
+                chars.next();
+            }
+            continue;
+        }
+        if chars.peek() != Some(&'=') {
+            continue;
+        }
+        chars.next(); // 消耗 '='
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_whitespace() {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let mut value = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next(); // 消耗开引号
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        value.push(escaped);
+                    }
+                } else if c == '"' {
+                    break;
+                } else {
+                    value.push(c);
+                }
+            }
+            // 跳过引号后直到下一个分号的残留字符
+            while let Some(&c) = chars.peek() {
+                chars.next();
+                if c == ';' {
+                    break;
+                }
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c == ';' {
+                    chars.next();
+                    break;
+                }
+                value.push(c);
+                chars.next();
+            }
+            value = value.trim().to_string();
+        }
+        params.push((key, value));
+    }
+    params
+}
+
+/// 解码 RFC 5987 值：`charset'language'value-chars`（如 `UTF-8''InvoiceA.PNG`）。
+fn decode_rfc5987_value(raw: &str) -> Option<String> {
+    let mut parts = raw.splitn(3, '\'');
+    let charset = parts.next()?.trim();
+    let _lang = parts.next()?;
+    let encoded = parts.next()?;
+    if !charset.eq_ignore_ascii_case("utf-8")
+        && !charset.eq_ignore_ascii_case("utf8")
+        && !charset.is_empty()
+    {
+        return None;
+    }
+    Some(
+        percent_encoding::percent_decode_str(encoded)
+            .decode_utf8_lossy()
+            .into_owned(),
+    )
 }
 
 fn parse_content_type(header_block: &[u8]) -> String {
@@ -248,10 +375,22 @@ fn parse_content_type(header_block: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    fn build_form(boundary: &str, file_name: &str, file_field: &str, content: &[u8], fields: &[(&str, &str)]) -> Vec<u8> {
+    fn build_form(
+        boundary: &str,
+        file_name: &str,
+        file_field: &str,
+        content: &[u8],
+        fields: &[(&str, &str)],
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         for (k, v) in fields {
-            out.extend_from_slice(format!("--{}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n", boundary, k, v).as_bytes());
+            out.extend_from_slice(
+                format!(
+                    "--{}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n",
+                    boundary, k, v
+                )
+                .as_bytes(),
+            );
         }
         out.extend_from_slice(
             format!(
@@ -267,7 +406,13 @@ mod tests {
 
     #[test]
     fn test_parse_multipart_basic() {
-        let bytes = build_form("X", "a.png", "file", b"PNGDATA", &[("visibility", "public")]);
+        let bytes = build_form(
+            "X",
+            "a.png",
+            "file",
+            b"PNGDATA",
+            &[("visibility", "public")],
+        );
         let form = parse_multipart(&bytes, "X", 1000).unwrap();
         assert_eq!(form.file.original_filename, "a.png");
         assert_eq!(form.file.buffer, b"PNGDATA");
@@ -304,8 +449,39 @@ mod tests {
 
     #[test]
     fn test_extract_boundary() {
-        assert_eq!(extract_boundary("multipart/form-data; boundary=abc"), Some("abc".into()));
-        assert_eq!(extract_boundary("multipart/form-data; boundary=\"x y\""), Some("x y".into()));
+        assert_eq!(
+            extract_boundary("multipart/form-data; boundary=abc"),
+            Some("abc".into())
+        );
+        assert_eq!(
+            extract_boundary("multipart/form-data; BOUNDARY=AbC-123"),
+            Some("AbC-123".into())
+        );
+        assert_eq!(
+            extract_boundary("multipart/form-data; boundary=\"x y\""),
+            Some("x y".into())
+        );
         assert_eq!(extract_boundary("application/json"), None);
+    }
+
+    #[test]
+    fn test_parse_multipart_preserves_case_and_utf8() {
+        let bytes = build_form("X", "InvoiceA.PNG", "file", b"PNGDATA", &[]);
+        let form = parse_multipart(&bytes, "X", 1000).unwrap();
+        assert_eq!(form.file.original_filename, "InvoiceA.PNG");
+
+        let bytes2 = build_form("X", "上海BW计划-IMG_0406.png", "file", b"PNGDATA", &[]);
+        let form2 = parse_multipart(&bytes2, "X", 1000).unwrap();
+        assert_eq!(form2.file.original_filename, "上海BW计划-IMG_0406.png");
+
+        // filename 在 name 之前（旧实现按 substring 找 name= 会错配 filename=）+ RFC 5987
+        let raw = concat!(
+            "--X\r\n",
+            "Content-Disposition: form-data; filename=\"fallback.png\"; filename*=UTF-8''InvoiceA%20%E4%B8%AD%E6%96%87.PNG; name=\"file\"\r\n",
+            "Content-Type: image/png\r\n\r\n",
+            "PNGDATA\r\n--X--\r\n"
+        );
+        let form3 = parse_multipart(raw.as_bytes(), "X", 1000).unwrap();
+        assert_eq!(form3.file.original_filename, "InvoiceA 中文.PNG");
     }
 }

@@ -25,7 +25,12 @@ pub async fn get_notification(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/notification"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/notification"),
+        Some(addr),
+    );
     let result: Result<Value, ApiError> = async {
         crate::auth::require_admin(&state, &headers, "/api/notification")?;
         let config = notify::get_notification_config_masked(&state)
@@ -46,7 +51,12 @@ pub async fn put_notification(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/notification"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/notification"),
+        Some(addr),
+    );
     let result = put_notification_inner(&state, &headers, body).await;
     match result {
         Ok(v) => respond(Ok(v), &req.url),
@@ -57,7 +67,10 @@ pub async fn put_notification(
 async fn put_notification_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Body) -> Api {
     crate::auth::require_admin(state, headers, "/api/notification")?;
 
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
     if body.is_null() || !body.is_object() {
         return Err(ApiError::bad_request("请求体格式错误"));
@@ -80,8 +93,8 @@ async fn put_notification_inner(state: &Arc<AppState>, headers: &HeaderMap, body
     }
 
     // 当前配置（解密后现值）
-    let current = notify::get_notification_config(state)
-        .map_err(|_| ApiError::internal("保存配置失败"))?;
+    let current =
+        notify::get_notification_config(state).map_err(|_| ApiError::internal("保存配置失败"))?;
 
     // keepOr：未传/掩码 → 保留现值；keepStr：未传 → 现值（否则 String 强转）；
     // keepBool：未传 → 现值，否则仅严格 true 视为 true
@@ -89,7 +102,10 @@ async fn put_notification_inner(state: &Arc<AppState>, headers: &HeaderMap, body
         match incoming {
             None => existing.to_string(),
             Some(v) => {
-                let text = v.as_str().map(|s| s.to_string()).unwrap_or_else(|| crate::channels::js_string(v));
+                let text = v
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| crate::channels::js_string(v));
                 if secretbox::is_masked_secret(&text) {
                     existing.to_string()
                 } else {
@@ -111,11 +127,19 @@ async fn put_notification_inner(state: &Arc<AppState>, headers: &HeaderMap, body
         }
     };
 
-    let enabled = keep_bool(field(&body, "enabled"), current["enabled"].as_bool().unwrap_or(false));
+    let enabled = keep_bool(
+        field(&body, "enabled"),
+        current["enabled"].as_bool().unwrap_or(false),
+    );
     let method_final = method
         .filter(|m| !m.is_empty())
         .map(|m| m.to_string())
-        .or_else(|| current.get("method").and_then(|m| m.as_str()).map(|s| s.to_string()))
+        .or_else(|| {
+            current
+                .get("method")
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string())
+        })
         .unwrap_or_else(|| "webhook".to_string());
 
     let types_in = body.get("types");
@@ -200,7 +224,12 @@ pub async fn test_notification(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/notification/test"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/notification/test"),
+        Some(addr),
+    );
     let result = test_notification_inner(&state, &headers, body).await;
     match result {
         Ok(v) => respond(Ok(v), &req.url),
@@ -211,7 +240,10 @@ pub async fn test_notification(
 async fn test_notification_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Body) -> Api {
     crate::auth::require_admin(state, headers, "/api/notification/test")?;
 
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
     if body.is_null() || !body.is_object() {
         return Err(ApiError::bad_request("请求体格式错误"));
@@ -223,7 +255,10 @@ async fn test_notification_inner(state: &Arc<AppState>, headers: &HeaderMap, bod
     let unmask = |incoming: Option<&Value>, existing: &str| -> String {
         match incoming {
             Some(v) => {
-                let text = v.as_str().map(|s| s.to_string()).unwrap_or_else(|| crate::channels::js_string(v));
+                let text = v
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| crate::channels::js_string(v));
                 if secretbox::is_masked_secret(&text) {
                     existing.to_string()
                 } else {
@@ -234,7 +269,10 @@ async fn test_notification_inner(state: &Arc<AppState>, headers: &HeaderMap, bod
         }
     };
     let str_field = |v: &Value, key: &str| -> String {
-        v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
     };
 
     let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
@@ -245,7 +283,10 @@ async fn test_notification_inner(state: &Arc<AppState>, headers: &HeaderMap, bod
 
     let result = match method {
         "serverchan" => {
-            let send_key_in = serverchan.and_then(|s| s.get("sendKey")).and_then(|v| v.as_str()).unwrap_or("");
+            let send_key_in = serverchan
+                .and_then(|s| s.get("sendKey"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if send_key_in.is_empty() {
                 return Err(ApiError::bad_request("请提供 Server酱 SendKey"));
             }
@@ -260,9 +301,14 @@ async fn test_notification_inner(state: &Arc<AppState>, headers: &HeaderMap, bod
             let service = str_field(email.unwrap_or(&Value::Null), "service");
             let host = str_field(email.unwrap_or(&Value::Null), "host");
             let user = str_field(email.unwrap_or(&Value::Null), "user");
-            let pass_in = email.and_then(|e| e.get("pass")).and_then(|v| v.as_str()).unwrap_or("");
+            let pass_in = email
+                .and_then(|e| e.get("pass"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if (service.is_empty() && host.is_empty()) || user.is_empty() || pass_in.is_empty() {
-                return Err(ApiError::bad_request("请提供完整的邮件配置（service 或 host，以及 user、pass）"));
+                return Err(ApiError::bad_request(
+                    "请提供完整的邮件配置（service 或 host，以及 user、pass）",
+                ));
             }
             let e = email.cloned().unwrap_or(json!({}));
             crate::channels::channel_test(
@@ -281,7 +327,10 @@ async fn test_notification_inner(state: &Arc<AppState>, headers: &HeaderMap, bod
             .await
         }
         "telegram" => {
-            let token_in = telegram.and_then(|t| t.get("token")).and_then(|v| v.as_str()).unwrap_or("");
+            let token_in = telegram
+                .and_then(|t| t.get("token"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let chat_id = telegram.map(|t| str_field(t, "chatId")).unwrap_or_default();
             if token_in.is_empty() || chat_id.is_empty() {
                 return Err(ApiError::bad_request("请提供 Telegram Token 和 Chat ID"));
@@ -298,7 +347,10 @@ async fn test_notification_inner(state: &Arc<AppState>, headers: &HeaderMap, bod
             .await
         }
         _ => {
-            let url = webhook.and_then(|w| w.get("url")).and_then(|v| v.as_str()).unwrap_or("");
+            let url = webhook
+                .and_then(|w| w.get("url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if url.is_empty() {
                 return Err(ApiError::bad_request("请提供 Webhook URL"));
             }
@@ -307,7 +359,10 @@ async fn test_notification_inner(state: &Arc<AppState>, headers: &HeaderMap, bod
         }
     };
 
-    let success = result.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+    let success = result
+        .get("success")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let message = if success {
         result
             .get("message")

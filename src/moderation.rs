@@ -2,8 +2,10 @@
 //! 任务态 pending → processing → completed | failed(可重试≤3, 60s 间隔) | error(终态)。
 //! 认领写唯一 claimToken；所有回写经 claimToken + 媒体版本门控；fail-close。
 
+use once_cell::sync::Lazy;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tokio::sync::Notify;
 
 use serde_json::{json, Value};
 
@@ -17,10 +19,16 @@ const RETRY_INTERVAL_MS: u64 = 60 * 1000;
 const PROCESS_INTERVAL_MS: u64 = 5 * 1000;
 
 static PROCESSOR_RUNNING: AtomicBool = AtomicBool::new(false);
-static RETRY_SCHEDULED: AtomicBool = AtomicBool::new(false);
+static QUEUE_NOTIFY: Lazy<Notify> = Lazy::new(Notify::new);
 
 /// createModerationTask：插入 pending 任务并启动处理器。
-pub fn create_task(state: &Arc<AppState>, image_id: &str, image_uuid: &str, filename: &str, version: i64) -> Result<ModerationTask, crate::error::ApiError> {
+pub fn create_task(
+    state: &Arc<AppState>,
+    image_id: &str,
+    image_uuid: &str,
+    filename: &str,
+    version: i64,
+) -> Result<ModerationTask, crate::error::ApiError> {
     let now = iso_now();
     let task = ModerationTask {
         id: uuid_v4(),
@@ -37,7 +45,11 @@ pub fn create_task(state: &Arc<AppState>, image_id: &str, image_uuid: &str, file
         updated_at: now,
     };
     state.db.insert_task(&task)?;
-    crate::log_info!("[ModerationQueue] 创建审核任务: {} (图片: {})", task.id, image_uuid);
+    crate::log_info!(
+        "[ModerationQueue] 创建审核任务: {} (图片: {})",
+        task.id,
+        image_uuid
+    );
     start_processor(state);
     Ok(task)
 }
@@ -54,39 +66,50 @@ pub fn recover_processing_tasks(state: &AppState) -> i64 {
     n
 }
 
-/// startProcessor：启动 5s 轮询单 worker。
+/// startProcessor：原子启动单 worker，已运行时立即唤醒休眠中的重试/轮询循环。
 pub fn start_processor(state: &Arc<AppState>) {
-    if PROCESSOR_RUNNING.load(Ordering::SeqCst) {
-        // 已在跑：若挂着 60s 重试计时则立刻继续
-        if RETRY_SCHEDULED.swap(false, Ordering::SeqCst) {
-            kick_queue(state);
-        }
+    if PROCESSOR_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        QUEUE_NOTIFY.notify_one();
         return;
     }
-    PROCESSOR_RUNNING.store(true, Ordering::SeqCst);
     crate::log_info!("[ModerationQueue] 启动审核任务处理器");
     let state = state.clone();
     tokio::spawn(async move {
+        struct RunningGuard;
+        impl Drop for RunningGuard {
+            fn drop(&mut self) {
+                PROCESSOR_RUNNING.store(false, Ordering::SeqCst);
+            }
+        }
+        let _running_guard = RunningGuard;
         // 确保崩溃恢复先于首次选取完成（避免空队列提前停转）
         recover_processing_tasks(&state);
         loop {
             let has_more = process_queue_once(&state).await;
-            if PROCESSOR_RUNNING.load(Ordering::SeqCst) == false {
-                break;
-            }
             match has_more {
                 QueueOutcome::Empty => {
-                    PROCESSOR_RUNNING.store(false, Ordering::SeqCst);
                     crate::log_info!("[ModerationQueue] 队列已清空，处理器停止");
                     return;
                 }
                 QueueOutcome::RetryLater => {
                     crate::log_info!("[ModerationQueue] 服务不可用，60秒后重试...");
-                    tokio::time::sleep(std::time::Duration::from_millis(RETRY_INTERVAL_MS)).await;
-                    crate::log_info!("[ModerationQueue] 开始重试...");
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(RETRY_INTERVAL_MS)) => {
+                            crate::log_info!("[ModerationQueue] 开始重试...");
+                        }
+                        _ = QUEUE_NOTIFY.notified() => {
+                            crate::log_info!("[ModerationQueue] 收到新任务通知，提前唤醒队列处理");
+                        }
+                    }
                 }
                 QueueOutcome::Continue => {
-                    tokio::time::sleep(std::time::Duration::from_millis(PROCESS_INTERVAL_MS)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(PROCESS_INTERVAL_MS)) => {}
+                        _ = QUEUE_NOTIFY.notified() => {}
+                    }
                 }
             }
         }
@@ -103,10 +126,6 @@ pub fn ensure_started_at_boot(state: &Arc<AppState>) {
     if backlog > 0 {
         start_processor(state);
     }
-}
-
-fn kick_queue(_state: &AppState) {
-    // 由 create_task 直接调用 start_processor；此处无操作
 }
 
 enum QueueOutcome {
@@ -156,12 +175,24 @@ async fn process_task(state: &Arc<AppState>, task: &ModerationTask) -> TaskResul
     let image = match image {
         Some(img) => img,
         None => {
-            finalize_if_owned(state, &task.id, &claim_token, json!({"status": "error", "error": "媒体状态已变更，任务终止"}));
+            finalize_if_owned(
+                state,
+                &task.id,
+                &claim_token,
+                json!({"status": "error", "error": "媒体状态已变更，任务终止"}),
+            );
             return TaskResult::Done;
         }
     };
-    if image.is_deleted || !(image.moderation_status == "pending" || image.moderation_status == "failed") {
-        finalize_if_owned(state, &task.id, &claim_token, json!({"status": "error", "error": "媒体状态已变更，任务终止"}));
+    if image.is_deleted
+        || !(image.moderation_status == "pending" || image.moderation_status == "failed")
+    {
+        finalize_if_owned(
+            state,
+            &task.id,
+            &claim_token,
+            json!({"status": "error", "error": "媒体状态已变更，任务终止"}),
+        );
         if image.is_deleted && image.moderation_status == "pending" {
             let ver = image.moderation_version;
             state.db.execute_media(
@@ -174,21 +205,39 @@ async fn process_task(state: &Arc<AppState>, task: &ModerationTask) -> TaskResul
     let expected_version = image.moderation_version;
     if let Some(task_version) = task.version {
         if task_version != expected_version {
-            finalize_if_owned(state, &task.id, &claim_token, json!({"status": "error", "error": "审核版本已过期，任务终止"}));
+            finalize_if_owned(
+                state,
+                &task.id,
+                &claim_token,
+                json!({"status": "error", "error": "审核版本已过期，任务终止"}),
+            );
             return TaskResult::Done;
         }
     }
 
-    crate::log_info!("[ModerationQueue] 开始处理任务: {} (图片: {})", task.id, task.image_uuid);
+    crate::log_info!(
+        "[ModerationQueue] 开始处理任务: {} (图片: {})",
+        task.id,
+        task.image_uuid
+    );
 
     let policy = policy::get_upload_policy(&state.db);
     let content_safety = policy["contentSafety"].clone();
 
-    if !content_safety.get("enabled").map(|v| v == &Value::Bool(true)).unwrap_or(false) {
-        let owned = finalize_if_owned(state, &task.id, &claim_token, json!({
-            "status": "error",
-            "result": { "skipped": true, "reason": "内容安全检测未启用" }
-        }));
+    if !content_safety
+        .get("enabled")
+        .map(|v| v == &Value::Bool(true))
+        .unwrap_or(false)
+    {
+        let owned = finalize_if_owned(
+            state,
+            &task.id,
+            &claim_token,
+            json!({
+                "status": "error",
+                "result": { "skipped": true, "reason": "内容安全检测未启用" }
+            }),
+        );
         if owned {
             state.db.execute_media(
                 "UPDATE media SET moderationStatus = 'failed', moderationChecked = 0, updatedAt = ?3 WHERE _id = ?1 AND moderationStatus = 'pending' AND moderationVersion = ?2",
@@ -202,16 +251,31 @@ async fn process_task(state: &Arc<AppState>, task: &ModerationTask) -> TaskResul
     // moderateImage：fail-close（任何错误 → {success:false, error}，不抛）
     let result = moderate_image(state, &task.image_id, &task.filename, &content_safety).await;
 
-    if result.get("success").map(|v| v == &Value::Bool(true)).unwrap_or(false) {
-        let owned = finalize_if_owned(state, &task.id, &claim_token, json!({
-            "status": "completed",
-            "result": result,
-        }));
+    if result
+        .get("success")
+        .map(|v| v == &Value::Bool(true))
+        .unwrap_or(false)
+    {
+        let owned = finalize_if_owned(
+            state,
+            &task.id,
+            &claim_token,
+            json!({
+                "status": "completed",
+                "result": result,
+            }),
+        );
         if !owned {
-            crate::log_info!("[ModerationQueue] 任务 {} 已被人工决定覆盖，忽略迟到的成功结果", task.id);
+            crate::log_info!(
+                "[ModerationQueue] 任务 {} 已被人工决定覆盖，忽略迟到的成功结果",
+                task.id
+            );
             return TaskResult::Done;
         }
-        let is_nsfw = result.get("isNsfw").map(|v| v == &Value::Bool(true)).unwrap_or(false);
+        let is_nsfw = result
+            .get("isNsfw")
+            .map(|v| v == &Value::Bool(true))
+            .unwrap_or(false);
         let n = state.db.execute_media(
             "UPDATE media SET moderationStatus = 'completed', moderationResult = ?3, moderationChecked = 1, isNsfw = ?4, updatedAt = ?5 WHERE _id = ?1 AND moderationStatus IN ('pending','failed') AND isDeleted = 0 AND moderationVersion = ?2",
             rusqlite::params![
@@ -223,13 +287,26 @@ async fn process_task(state: &Arc<AppState>, task: &ModerationTask) -> TaskResul
             ],
         );
         if n == 0 {
-            crate::log_info!("[ModerationQueue] 图片 {} 已被人工处理，跳过结果写入", task.image_uuid);
+            crate::log_info!(
+                "[ModerationQueue] 图片 {} 已被人工处理，跳过结果写入",
+                task.image_uuid
+            );
             return TaskResult::Done;
         }
 
         if is_nsfw {
-            crate::log_error!("[ModerationQueue] 检测到违规内容: 图片 {} (score: {})", task.image_uuid, result.get("score").map(|v| v.to_string()).unwrap_or_default());
-            let auto_blacklist = content_safety.get("autoBlacklistIp").map(|v| v == &Value::Bool(true)).unwrap_or(false);
+            crate::log_error!(
+                "[ModerationQueue] 检测到违规内容: 图片 {} (score: {})",
+                task.image_uuid,
+                result
+                    .get("score")
+                    .map(|v| v.to_string())
+                    .unwrap_or_default()
+            );
+            let auto_blacklist = content_safety
+                .get("autoBlacklistIp")
+                .map(|v| v == &Value::Bool(true))
+                .unwrap_or(false);
             if auto_blacklist {
                 if let Some(fresh) = state.db.find_media_by_id(&task.image_id) {
                     if !fresh.ip.is_empty() && fresh.ip != "unknown" {
@@ -251,37 +328,65 @@ async fn process_task(state: &Arc<AppState>, task: &ModerationTask) -> TaskResul
         let site_url = state
             .db
             .get_setting("appSettings")
-            .and_then(|v| v.get("siteUrl").and_then(|s| s.as_str()).map(|s| s.to_string()))
+            .and_then(|v| {
+                v.get("siteUrl")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string())
+            })
             .unwrap_or_default()
             .trim_end_matches('/')
             .to_string();
         let ext = task.filename.rsplit('.').next().unwrap_or("").to_string();
-        let full_url = if site_url.is_empty() { String::new() } else { format!("{}/i/{}.{}", site_url, task.image_uuid, ext) };
+        let full_url = if site_url.is_empty() {
+            String::new()
+        } else {
+            format!("{}/i/{}.{}", site_url, task.image_uuid, ext)
+        };
         let st = state.clone();
         let (tid, tfn, turl, score, provider) = (
             task.image_id.clone(),
             task.filename.clone(),
             full_url,
             result.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            result.get("provider").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            result
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
         );
         tokio::spawn(async move {
             crate::notify::send_nsfw_notification(st, &tid, &tfn, &turl, is_nsfw, score, &provider);
         });
 
-        crate::log_info!("[ModerationQueue] 任务完成: {} (isNsfw: {}, score: {})", task.id, is_nsfw, result.get("score").map(|v| v.to_string()).unwrap_or_default());
+        crate::log_info!(
+            "[ModerationQueue] 任务完成: {} (isNsfw: {}, score: {})",
+            task.id,
+            is_nsfw,
+            result
+                .get("score")
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+        );
         return TaskResult::Done;
     }
 
     // 检测失败：可重试
     let new_retry = task.retry_count + 1;
-    let owned = finalize_if_owned(state, &task.id, &claim_token, json!({
-        "status": "failed",
-        "retryCount": new_retry,
-        "error": result.get("error").and_then(|v| v.as_str()).unwrap_or("检测请求失败"),
-    }));
+    let owned = finalize_if_owned(
+        state,
+        &task.id,
+        &claim_token,
+        json!({
+            "status": "failed",
+            "retryCount": new_retry,
+            "error": result.get("error").and_then(|v| v.as_str()).unwrap_or("检测请求失败"),
+        }),
+    );
     if !owned {
-        crate::log_info!("[ModerationQueue] 任务 {} 已被人工决定覆盖，忽略迟到的失败结果", task.id);
+        crate::log_info!(
+            "[ModerationQueue] 任务 {} 已被人工决定覆盖，忽略迟到的失败结果",
+            task.id
+        );
         return TaskResult::Done;
     }
     state.db.execute_media(
@@ -293,14 +398,22 @@ async fn process_task(state: &Arc<AppState>, task: &ModerationTask) -> TaskResul
             iso_now()
         ],
     );
-    crate::log_info!("[ModerationQueue] 任务失败: {} (error: {}, retry: {}/{})", task.id, result.get("error").and_then(|v| v.as_str()).unwrap_or(""), new_retry, MAX_RETRY_COUNT);
+    crate::log_info!(
+        "[ModerationQueue] 任务失败: {} (error: {}, retry: {}/{})",
+        task.id,
+        result.get("error").and_then(|v| v.as_str()).unwrap_or(""),
+        new_retry,
+        MAX_RETRY_COUNT
+    );
     TaskResult::Retry
 }
 
 /// finalizeTaskIfOwned：claimToken 门控的条件回写。
 fn finalize_if_owned(state: &AppState, task_id: &str, claim_token: &str, fields: Value) -> bool {
     let status = fields.get("status").and_then(|v| v.as_str()).unwrap_or("");
-    let result_json = fields.get("result").map(|r| serde_json::to_string(r).unwrap_or_default());
+    let result_json = fields
+        .get("result")
+        .map(|r| serde_json::to_string(r).unwrap_or_default());
     let error = fields.get("error").and_then(|v| v.as_str());
     let retry_count = fields.get("retryCount").and_then(|v| v.as_i64());
     let n = match (result_json, error, retry_count) {
@@ -337,17 +450,31 @@ pub fn retry_failed_tasks(state: &Arc<AppState>) -> i64 {
 // ============ 检测器（moderation.js 对等）============
 
 /// moderateImage：fail-close，永不抛错。
-pub async fn moderate_image(state: &AppState, image_id: &str, filename: &str, content_safety: &Value) -> Value {
-    if !content_safety.get("enabled").map(|v| v == &Value::Bool(true)).unwrap_or(false) {
+pub async fn moderate_image(
+    state: &AppState,
+    image_id: &str,
+    filename: &str,
+    content_safety: &Value,
+) -> Value {
+    if !content_safety
+        .get("enabled")
+        .map(|v| v == &Value::Bool(true))
+        .unwrap_or(false)
+    {
         return json!({ "success": true, "skipped": true, "reason": "内容安全检测未启用" });
     }
-    let provider_key = content_safety.get("provider").and_then(|v| v.as_str()).unwrap_or("nsfwdet").to_string();
-    let empty = json!({});
+    let provider_key = content_safety
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .unwrap_or("nsfwdet")
+        .to_string();
     let provider_config = content_safety
         .get("providers")
         .and_then(|p| p.get(&provider_key))
         .cloned()
-        .unwrap_or_else(|| policy::default_content_safety_config()["providers"][&provider_key].clone());
+        .unwrap_or_else(|| {
+            policy::default_content_safety_config()["providers"][&provider_key].clone()
+        });
 
     if provider_config.is_null() {
         return json!({ "success": false, "error": format!("检测服务 {} 配置不存在", provider_key) });
@@ -364,8 +491,12 @@ pub async fn moderate_image(state: &AppState, image_id: &str, filename: &str, co
 
     let result = match provider_key.as_str() {
         "nsfwdet" => detect_nsfwdet(state, &image_buffer, filename, &provider_config).await,
-        "nsfw_detector" => detect_nsfw_detector(state, &image_buffer, filename, &provider_config).await,
-        _ => return json!({ "success": false, "error": format!("不支持的检测服务: {}", provider_key) }),
+        "nsfw_detector" => {
+            detect_nsfw_detector(state, &image_buffer, filename, &provider_config).await
+        }
+        _ => {
+            return json!({ "success": false, "error": format!("不支持的检测服务: {}", provider_key) })
+        }
     };
 
     match result {
@@ -374,12 +505,19 @@ pub async fn moderate_image(state: &AppState, image_id: &str, filename: &str, co
             v["imageId"] = json!(image_id);
             v
         }
-        Err(e) => json!({ "success": false, "error": e, "provider": provider_key, "imageId": image_id }),
+        Err(e) => {
+            json!({ "success": false, "error": e, "provider": provider_key, "imageId": image_id })
+        }
     }
 }
 
 /// nsfwdet 适配器：POST https://nsfwdet.com/api/v1/detect-nsfw，multipart 字段 image，X-API-Key 头。
-async fn detect_nsfwdet(state: &AppState, buffer: &[u8], filename: &str, config: &Value) -> Result<Value, String> {
+async fn detect_nsfwdet(
+    state: &AppState,
+    buffer: &[u8],
+    filename: &str,
+    config: &Value,
+) -> Result<Value, String> {
     let api_url = config
         .get("apiUrl")
         .and_then(|v| v.as_str())
@@ -416,18 +554,35 @@ async fn detect_nsfwdet(state: &AppState, buffer: &[u8], filename: &str, config:
         headers.push(("X-API-Key".to_string(), api_key));
     }
 
-    let response = crate::netguard::pinned_fetch(&api_url, "POST", headers, Some(body), 30_000, 10 * 1024 * 1024)
-        .await
-        .map_err(|e| format!("检测请求失败: {}", e.message))?;
+    let response = crate::netguard::pinned_fetch(
+        &api_url,
+        "POST",
+        headers,
+        Some(body),
+        30_000,
+        10 * 1024 * 1024,
+    )
+    .await
+    .map_err(|e| format!("检测请求失败: {}", e.message))?;
     if response.status < 200 || response.status >= 300 {
         return Err(format!("API请求失败: HTTP {}", response.status));
     }
-    let parsed: Value = serde_json::from_slice(&response.body).map_err(|_| "API响应不是有效 JSON".to_string())?;
+    let parsed: Value =
+        serde_json::from_slice(&response.body).map_err(|_| "API响应不是有效 JSON".to_string())?;
     if parsed.get("code").and_then(|c| c.as_i64()) != Some(0) {
-        return Err(format!("API返回错误: code={}", parsed.get("code").map(|c| c.to_string()).unwrap_or_default()));
+        return Err(format!(
+            "API返回错误: code={}",
+            parsed
+                .get("code")
+                .map(|c| c.to_string())
+                .unwrap_or_default()
+        ));
     }
     let nsfw_score = parsed["result"]["nsfw"].as_f64().unwrap_or(0.0);
-    let threshold = config.get("threshold").and_then(|v| v.as_f64()).unwrap_or(0.5);
+    let threshold = config
+        .get("threshold")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.5);
     Ok(json!({
         "success": true,
         "isNsfw": nsfw_score >= threshold,
@@ -438,7 +593,12 @@ async fn detect_nsfwdet(state: &AppState, buffer: &[u8], filename: &str, config:
 }
 
 /// nsfw_detector 适配器：须 apiUrl；multipart 字段 file；Authorization: Bearer；status==='success'。
-async fn detect_nsfw_detector(state: &AppState, buffer: &[u8], filename: &str, config: &Value) -> Result<Value, String> {
+async fn detect_nsfw_detector(
+    state: &AppState,
+    buffer: &[u8],
+    filename: &str,
+    config: &Value,
+) -> Result<Value, String> {
     let api_url = config
         .get("apiUrl")
         .and_then(|v| v.as_str())
@@ -472,24 +632,44 @@ async fn detect_nsfw_detector(state: &AppState, buffer: &[u8], filename: &str, c
     body.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
 
     let mut headers = vec![
-        ("Content-Type".to_string(), format!("multipart/form-data; boundary={}", boundary)),
-        ("Accept".to_string(), "application/json, text/plain, */*".to_string()),
+        (
+            "Content-Type".to_string(),
+            format!("multipart/form-data; boundary={}", boundary),
+        ),
+        (
+            "Accept".to_string(),
+            "application/json, text/plain, */*".to_string(),
+        ),
     ];
     if !api_key.is_empty() {
         headers.push(("Authorization".to_string(), format!("Bearer {}", api_key)));
     }
 
-    let response = crate::netguard::pinned_fetch(&api_url, "POST", headers, Some(body), 30_000, 10 * 1024 * 1024)
-        .await
-        .map_err(|e| format!("检测请求失败: {}", e.message))?;
+    let response = crate::netguard::pinned_fetch(
+        &api_url,
+        "POST",
+        headers,
+        Some(body),
+        30_000,
+        10 * 1024 * 1024,
+    )
+    .await
+    .map_err(|e| format!("检测请求失败: {}", e.message))?;
     if response.status < 200 || response.status >= 300 {
         return Err(format!("API请求失败: HTTP {}", response.status));
     }
-    let parsed: Value = serde_json::from_slice(&response.body).map_err(|_| "API响应不是有效 JSON".to_string())?;
+    let parsed: Value =
+        serde_json::from_slice(&response.body).map_err(|_| "API响应不是有效 JSON".to_string())?;
     if parsed.get("status").and_then(|v| v.as_str()) != Some("success") {
         return Err(format!(
             "API返回错误状态: {}",
-            parsed.get("status").and_then(|v| v.as_str()).unwrap_or("unknown").chars().take(64).collect::<String>()
+            parsed
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .chars()
+                .take(64)
+                .collect::<String>()
         ));
     }
     let nsfw_score = parsed["result"]["nsfw"].as_f64().unwrap_or(0.0);

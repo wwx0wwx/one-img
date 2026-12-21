@@ -17,7 +17,8 @@ const PATH_ITEM: &str = "/api/users/:id";
 
 /// JS /[\u0000-\u001f\u007f<>]/
 fn has_forbidden_username_char(s: &str) -> bool {
-    s.chars().any(|c| (('\u{0}'..='\u{1f}').contains(&c)) || c == '\u{7f}' || c == '<' || c == '>')
+    s.chars()
+        .any(|c| (('\u{0}'..='\u{1f}').contains(&c)) || c == '\u{7f}' || c == '<' || c == '>')
 }
 
 pub async fn list(
@@ -25,7 +26,12 @@ pub async fn list(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/users"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/users"),
+        Some(addr),
+    );
     let result = (|| async {
         crate::auth::require_admin(&state, &headers, PATH_LIST)?;
         let mut users = state.db.list_users();
@@ -42,14 +48,22 @@ pub async fn create(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/users"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/users"),
+        Some(addr),
+    );
     let result = create_inner(&state, &headers, body).await;
     respond(result, &req.url)
 }
 
 async fn create_inner(state: &Arc<AppState>, headers: &HeaderMap, body: axum::body::Body) -> Api {
     crate::auth::require_admin(state, headers, PATH_LIST)?;
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
     if body.is_null() || !body.is_object() || body.is_array() {
         return Err(ApiError::bad_request("请求体格式错误"));
@@ -95,7 +109,14 @@ async fn create_inner(state: &Arc<AppState>, headers: &HeaderMap, body: axum::bo
         updated_at: now,
         last_login_at: None,
     };
-    state.db.insert_user(&user)?;
+    state.db.insert_user(&user).map_err(|e| {
+        if let rusqlite::Error::SqliteFailure(err, _) = &e {
+            if err.code == rusqlite::ErrorCode::ConstraintViolation {
+                return ApiError::bad_request("用户名已存在");
+            }
+        }
+        ApiError::from(e)
+    })?;
     Ok(json!({ "success": true, "message": "用户创建成功", "data": user.sanitize() }))
 }
 
@@ -106,14 +127,27 @@ pub async fn update(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/users/:id"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/users/:id"),
+        Some(addr),
+    );
     let result = update_inner(&state, &headers, &id, body).await;
     respond(result, &req.url)
 }
 
-async fn update_inner(state: &Arc<AppState>, headers: &HeaderMap, id: &str, body: axum::body::Body) -> Api {
+async fn update_inner(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    id: &str,
+    body: axum::body::Body,
+) -> Api {
     let admin = crate::auth::require_admin(state, headers, PATH_ITEM)?;
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
     if body.is_null() || !body.is_object() || body.is_array() {
         return Err(ApiError::bad_request("请求体格式错误"));
@@ -173,7 +207,11 @@ async fn update_inner(state: &Arc<AppState>, headers: &HeaderMap, id: &str, body
     }
 
     if let Some(v) = body.get("status") {
-        let next = if *v == json!("disabled") { "disabled" } else { "active" };
+        let next = if *v == json!("disabled") {
+            "disabled"
+        } else {
+            "active"
+        };
         status_set = Some(next.to_string());
         if next == "disabled" {
             revoke_tokens = true;
@@ -181,7 +219,11 @@ async fn update_inner(state: &Arc<AppState>, headers: &HeaderMap, id: &str, body
     }
 
     if let Some(v) = body.get("role") {
-        let next = if *v == json!("admin") { "admin" } else { "user" };
+        let next = if *v == json!("admin") {
+            "admin"
+        } else {
+            "user"
+        };
         if user.role == "admin" && next != "admin" {
             let active_admins = state.db.count_active_admins();
             if active_admins <= 1 {
@@ -202,18 +244,32 @@ async fn update_inner(state: &Arc<AppState>, headers: &HeaderMap, id: &str, body
     if password_set.is_some() || revoke_tokens {
         tv_set = Some(user.token_version.max(1) + 1);
     }
-    let rpc_set = if password_set.is_some() { Some(true) } else { None };
+    let rpc_set = if password_set.is_some() {
+        Some(true)
+    } else {
+        None
+    };
 
-    state.db.update_user_set(
-        id,
-        username_set.as_deref(),
-        password_set.as_deref(),
-        role_set.as_deref(),
-        status_set.as_deref(),
-        rpc_set,
-        tv_set,
-        None,
-    )?;
+    state
+        .db
+        .update_user_set(
+            id,
+            username_set.as_deref(),
+            password_set.as_deref(),
+            role_set.as_deref(),
+            status_set.as_deref(),
+            rpc_set,
+            tv_set,
+            None,
+        )
+        .map_err(|e| {
+            if let rusqlite::Error::SqliteFailure(err, _) = &e {
+                if err.code == rusqlite::ErrorCode::ConstraintViolation {
+                    return ApiError::bad_request("用户名已存在");
+                }
+            }
+            ApiError::from(e)
+        })?;
     if let Some(renamed) = renamed_to {
         state.db.execute_media(
             "UPDATE media SET ownerName = ?2, uploadedBy = ?2 WHERE ownerId = ?1",

@@ -3,9 +3,9 @@
 # 备份期间请暂停写入，跨文件提交不能靠 rsync 实现原子性。
 # 增量复用前按内容校验（--checksum），并在暂存副本上用独立源站 SHA-256 清单逐项核对，
 # 防止历史快照静默损坏经 --link-dest 污染新快照。
-# 数据库文件为 SQLite：一并拷贝 *.db / *.db-wal / *.db-shm；离线一致性检查由
-# oneimg-rs check-data 执行（打开副本时会把 WAL 回写进副本主库，属预期行为；
-# 因此逐项 SHA-256 核对必须在 check-data 之前完成）。
+# 数据库文件为 SQLite：先原样拷贝 *.db / *.db-wal / *.db-shm 到暂存目录并用源清单逐字节核对，
+# 再经 `oneimg-rs snapshot-db` 调用 SQLite Backup API + PRAGMA quick_check 导出自包含单文件库，
+# 最后用 `oneimg-rs check-data --strict` 验证 6 库结构、行解析与媒体文件一致性。
 set -euo pipefail
 umask 077
 self_dir=$(cd "$(dirname "$0")" && pwd)
@@ -21,8 +21,9 @@ if [[ "${ALLOW_LIVE_BACKUP:-0}" != "1" ]]; then
   for pid_dir in /proc/[0-9]*; do
     [[ "$pid_dir" = "/proc/$$" ]] && continue
     [[ -r "$pid_dir/cmdline" && -r "$pid_dir/environ" ]] || continue
-    if tr '\0' ' ' < "$pid_dir/cmdline" 2>/dev/null | grep -q 'oneimg-rs' \
-       && ! tr '\0' ' ' < "$pid_dir/cmdline" 2>/dev/null | grep -q 'check-data'; then
+    cmdline=$(tr '\0' ' ' < "$pid_dir/cmdline" 2>/dev/null || true)
+    if grep -q 'oneimg-rs' <<< "$cmdline" \
+       && ! grep -qE ' (check-data|snapshot-db|reset-password)( |$)' <<< "$cmdline"; then
       data_env=$(tr '\0' '\n' < "$pid_dir/environ" 2>/dev/null | sed -n 's/^ONEIMG_DATA_DIR=//p' | head -n 1 || true)
       pid_root=$(realpath -m "${data_env:-/app}" 2>/dev/null || echo "/app")
       if [[ "$pid_root" == "$source_root" ]]; then
@@ -62,8 +63,7 @@ for previous in "$root"/20??????_??????; do
 done
 rsync -a "${args[@]}" "$source_root/uploads/" "$stage/uploads/"
 
-# 3. 与源站独立 SHA-256 清单逐项比对（必须在 check-data 打开副本之前：
-#    check-data 会把 WAL 回写进副本主库，SQLite 随之删除 -wal/-shm 文件）
+# 3. 与源站独立 SHA-256 清单逐项比对（确保 db 含 WAL 与 uploads 逐字节来自停写源）
 (
   cd "$stage"
   sha256sum --quiet -c "$source_sums"
@@ -76,13 +76,22 @@ if [[ "$stage_files" != "$source_files" ]]; then
   exit 1
 fi
 
-# 4. 数据库结构与内容一致性检查（原版为 scripts/check-data.mjs）。
-#    打开副本会把 WAL 并入主库（自包含快照）；个别 -wal/-shm 残留时显式清理
-#    （此时内容已全部物化进主库，删除是安全的）。
-"$bin" check-data "$stage" --strict
-rm -f "$stage"/db/*.db-wal "$stage"/db/*.db-shm
+# 4. 使用 SQLite Online Backup API 将已校验的 db（含全部 WAL 已提交记录）导出为自包含单文件库，
+#    并对 6 库执行 PRAGMA quick_check（不触碰源目录）。
+mv "$stage/db" "$stage/db-raw"
+"$bin" snapshot-db "$stage/db-raw" "$stage/db"
+rm -rf -- "$stage/db-raw"
 
-# 5. 快照清单基于物化后的最终文件集重新生成并自检
+# 确认导出目录不含任何残留 -wal/-shm 文件
+if compgen -G "$stage/db/*.db-wal" > /dev/null || compgen -G "$stage/db/*.db-shm" > /dev/null; then
+  echo "备份校验失败：导出数据库目录仍存在 WAL/SHM 文件" >&2
+  exit 1
+fi
+
+# 5. 数据库结构、全表行反序列化与媒体文件一致性严格检查
+"$bin" check-data "$stage" --strict
+
+# 6. 快照清单基于导出后的最终文件集重新生成并自检
 (
   cd "$stage"
   { find db -maxdepth 1 -type f -name '*.db' -print0; find uploads -type f -print0; } | sort -z \

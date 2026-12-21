@@ -107,7 +107,10 @@ fn init_app_settings(state: &AppState) {
 
 /// 兼容历史：pending 媒体无活跃任务 → failed。
 fn fix_stranded_pending(state: &AppState) {
-    let pending = state.db.query_media("SELECT * FROM media WHERE moderationStatus = 'pending'", &[]);
+    let pending = state.db.query_media(
+        "SELECT * FROM media WHERE moderationStatus = 'pending'",
+        &[],
+    );
     if pending.is_empty() {
         return;
     }

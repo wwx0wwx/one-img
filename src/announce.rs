@@ -9,11 +9,13 @@ use regex::Regex;
 static ALLOWED_TAGS: &[&str] = &["p", "strong", "b", "em", "i", "u", "s", "a", "span", "br"];
 
 static STYLE_COLOR: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^(?:#[0-9a-fA-F]{3,8}|(?:rgb|rgba|hsl|hsla)\([0-9.,%\s]+\)|[a-zA-Z]{3,20})$").unwrap()
+    Regex::new(r"^(?:#[0-9a-fA-F]{3,8}|(?:rgb|rgba|hsl|hsla)\([0-9.,%\s]+\)|[a-zA-Z]{3,20})$")
+        .unwrap()
 });
 static STYLE_FONT_SIZE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^\d{1,3}(?:\.\d{1,2})?(?:px|em|rem|%)$").unwrap());
-static STYLE_FONT_WEIGHT: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(?:normal|bold|bolder|lighter|[1-9]00)$").unwrap());
+static STYLE_FONT_WEIGHT: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^(?:normal|bold|bolder|lighter|[1-9]00)$").unwrap());
 static STYLE_TEXT_ALIGN: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^(?:left|right|center|justify)$").unwrap());
 
@@ -100,7 +102,11 @@ mod tests {
     fn test_sanitize_javascript_stripped() {
         let html = "<a href=javascript:alert(1)>a</a><a href=\"javascript:alert(1)\">b</a><p>ok <strong>x</strong></p><a href=\"https://ok.com\">c</a>";
         let out = sanitize_announcement_html(html);
-        assert!(!out.contains("javascript:"), "javascript: 应被剥除: {}", out);
+        assert!(
+            !out.contains("javascript:"),
+            "javascript: 应被剥除: {}",
+            out
+        );
         assert!(out.contains("https://ok.com"), "正常链接保留: {}", out);
         assert!(out.contains("<strong>"), "安全标签保留: {}", out);
         assert!(out.contains("rel=\"noopener noreferrer\""));
@@ -113,7 +119,11 @@ mod tests {
         assert!(!out.contains("<script"));
         assert!(out.contains("color: red"));
         assert!(!out.contains("left: 0"), "非白名单样式属性应剥除: {}", out);
-        assert!(out.contains("background-color: rgb(1,2,3)"), "保留原始值: {}", out);
+        assert!(
+            out.contains("background-color: rgb(1,2,3)"),
+            "保留原始值: {}",
+            out
+        );
     }
 
     #[test]

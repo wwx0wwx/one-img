@@ -19,7 +19,13 @@ pub fn random_headers(image_url: &url::Url, spoof_referer: bool) -> Vec<(String,
     use rand::Rng;
     let mut rng = rand::thread_rng();
 
-    let chrome_versions = ["120.0.0.0", "121.0.0.0", "122.0.0.0", "123.0.0.0", "119.0.0.0"];
+    let chrome_versions = [
+        "120.0.0.0",
+        "121.0.0.0",
+        "122.0.0.0",
+        "123.0.0.0",
+        "119.0.0.0",
+    ];
     let edge_versions = ["120.0.0.0", "121.0.0.0", "122.0.0.0", "119.0.0.0"];
     let firefox_versions = ["121.0", "122.0", "123.0", "120.0", "119.0"];
     let platforms = [
@@ -45,8 +51,14 @@ pub fn random_headers(image_url: &url::Url, spoof_referer: bool) -> Vec<(String,
         let version = chrome_versions[rng.gen_range(0..chrome_versions.len())];
         let major: String = version.split('.').next().unwrap_or("120").to_string();
         (
-            format!("Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{} Safari/537.36", os, version),
-            Some(format!("\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"{}\", \"Google Chrome\";v=\"{}\"", major, major)),
+            format!(
+                "Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{} Safari/537.36",
+                os, version
+            ),
+            Some(format!(
+                "\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"{}\", \"Google Chrome\";v=\"{}\"",
+                major, major
+            )),
         )
     } else if browser_type < 0.85 {
         let version = edge_versions[rng.gen_range(0..edge_versions.len())];
@@ -57,12 +69,21 @@ pub fn random_headers(image_url: &url::Url, spoof_referer: bool) -> Vec<(String,
         )
     } else {
         let version = firefox_versions[rng.gen_range(0..firefox_versions.len())];
-        (format!("Mozilla/5.0 ({}; rv:{}) Gecko/20100101 Firefox/{}", os, version, version), None)
+        (
+            format!(
+                "Mozilla/5.0 ({}; rv:{}) Gecko/20100101 Firefox/{}",
+                os, version, version
+            ),
+            None,
+        )
     };
 
     let mut headers = vec![
         ("User-Agent".to_string(), user_agent),
-        ("Accept".to_string(), "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
+        (
+            "Accept".to_string(),
+            "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string(),
+        ),
         ("Accept-Language".to_string(), language.to_string()),
         // 不主动请求压缩编码，避免魔数嗅探失败或解压炸弹
         ("Accept-Encoding".to_string(), "identity".to_string()),
@@ -76,19 +97,24 @@ pub fn random_headers(image_url: &url::Url, spoof_referer: bool) -> Vec<(String,
     if let Some(sec) = sec_ch_ua {
         headers.push(("Sec-Ch-Ua".to_string(), sec));
         headers.push(("Sec-Ch-Ua-Mobile".to_string(), "?0".to_string()));
-        headers.push(("Sec-Ch-Ua-Platform".to_string(), format!("\"{}\"", platform)));
+        headers.push((
+            "Sec-Ch-Ua-Platform".to_string(),
+            format!("\"{}\"", platform),
+        ));
     }
 
     if spoof_referer {
-        let origin = format!("{}://{}", image_url.scheme(), image_url.host_str().unwrap_or(""));
+        let origin = format!(
+            "{}://{}",
+            image_url.scheme(),
+            image_url.host_str().unwrap_or("")
+        );
         headers.push(("Referer".to_string(), format!("{}/", origin)));
         headers.push(("Origin".to_string(), origin));
     }
 
     headers
 }
-
-
 
 /// importMediaFromUrl 参数。
 pub struct ImportParams<'a> {
@@ -111,24 +137,28 @@ pub async fn import_media_from_url(
     state: &Arc<AppState>,
     params: ImportParams<'_>,
 ) -> Result<Value, ApiError> {
-    let media_url = url::Url::parse(params.url)
-        .map_err(|_| ApiError::bad_request("无效的 URL 格式"))?;
+    let media_url =
+        url::Url::parse(params.url).map_err(|_| ApiError::bad_request("无效的 URL 格式"))?;
     if media_url.scheme() != "http" && media_url.scheme() != "https" {
         return Err(ApiError::bad_request("无效的 URL 格式"));
     }
 
-    // 解析并钉死 IP（私网/回环/映射/无法解析 → 拒）
-    crate::netguard::resolve_outbound_addr(media_url.host_str().unwrap_or(""))
-        .map_err(|e| e)?; // 私网拒绝在下载前触发（返回原错误信息）
+    // 异步解析并钉死 IP（单次解析防 TOCTOU/rebinding；私网拒绝保持原错误信息）
+    let host = media_url.host_str().unwrap_or("").to_string();
+    let port = media_url.port_or_known_default().unwrap_or(80);
+    let pinned_addrs = crate::netguard::resolve_pinned_async(&host, port).await?;
 
     let policy = policy::get_upload_policy(&state.db);
     let max_bytes = MAX_REMOTE_FILE_SIZE
         .min(media_service::get_max_file_size_for_role(&policy, &params.owner_role) as usize);
 
-    // 下载（钉死 IP、不跟随重定向、总超时 60s、双重限额）
+    // 下载（钉死同一批已验证 IP、不跟随重定向、总超时 60s、双重限额）
     let headers = random_headers(&media_url, state.config.spoof_referer);
-    let response = crate::netguard::pinned_fetch(
-        params.url,
+    let response = crate::netguard::pinned_fetch_with_addrs(
+        media_url.clone(),
+        &host,
+        port,
+        pinned_addrs,
         "GET",
         headers,
         None,
@@ -145,7 +175,10 @@ pub async fn import_media_from_url(
         )));
     }
     if response.status != 200 {
-        return Err(ApiError::bad_request(format!("无法下载媒体: HTTP {}", response.status)));
+        return Err(ApiError::bad_request(format!(
+            "无法下载媒体: HTTP {}",
+            response.status
+        )));
     }
 
     let get_header = |name: &str| -> String {
@@ -190,7 +223,7 @@ pub async fn import_media_from_url(
     let original_filename = formats::name_from_url(&media_url, &content_type);
     let mimetype: String = content_type.split(';').next().unwrap_or("").to_string();
 
-    let validated = media_service::validate_media_by_config(
+    media_service::validate_media_by_config(
         state,
         &original_filename,
         &mimetype,
@@ -199,14 +232,12 @@ pub async fn import_media_from_url(
         &policy,
         false,
     )?;
-    let _ = validated;
 
     let (_record, mut response_value) = media_service::create_media_record(
         state,
         &params.site_url,
         CreateMediaParams {
             original_filename: &original_filename,
-            mimetype: &mimetype,
             buffer: &buffer,
             owner_id: params.owner_id.clone(),
             owner_name: params.owner_name.clone(),
@@ -236,7 +267,9 @@ pub async fn import_media_from_url(
             params.ip.clone(),
         );
         tokio::spawn(async move {
-            crate::notify::send_upload_notification(st, &id, &fn_, &fmt, size, &full, &name, &mtype, &ip);
+            crate::notify::send_upload_notification(
+                st, &id, &fn_, &fmt, size, &full, &name, &mtype, &ip,
+            );
         });
     }
 

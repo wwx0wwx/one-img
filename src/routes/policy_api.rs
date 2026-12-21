@@ -22,7 +22,10 @@ pub fn mask_secret(value: &str) -> String {
     if chars.len() <= 4 {
         return "****".to_string();
     }
-    format!("****{}", chars[chars.len() - 4..].iter().collect::<String>())
+    format!(
+        "****{}",
+        chars[chars.len() - 4..].iter().collect::<String>()
+    )
 }
 
 pub async fn get_policy(
@@ -30,7 +33,12 @@ pub async fn get_policy(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/upload-policy"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/upload-policy"),
+        Some(addr),
+    );
     let result: Result<Value, ApiError> = (|| async {
         crate::auth::require_admin(&state, &headers, "/api/upload-policy")?;
         let mut policy_value = policy::get_upload_policy(&state.db);
@@ -61,7 +69,12 @@ pub async fn put_policy(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/upload-policy"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/upload-policy"),
+        Some(addr),
+    );
     let result = put_policy_inner(&state, &headers, body).await;
     match result {
         Ok(v) => respond(Ok(v), &req.url),
@@ -75,7 +88,10 @@ pub async fn put_policy(
 
 async fn put_policy_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Body) -> Api {
     crate::auth::require_admin(state, headers, "/api/upload-policy")?;
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
     if body.is_null() || !body.is_object() || body.is_array() {
         return Err(ApiError::bad_request("请求体格式错误"));

@@ -4,15 +4,21 @@ use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap};
 use axum::response::Response;
+use once_cell::sync::Lazy;
+use regex::Regex;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::error::ApiError;
 use crate::media_service;
-use crate::routes::{ctx, respond, Api};
 use crate::routes::blacklist::js_parse_int;
+use crate::routes::{ctx, respond, Api};
 use crate::state::AppState;
+
+static RE_PREVIEW_PATH: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)^([a-f0-9-]+)\.(\w+)$").unwrap());
+static RE_PREVIEW_RANGE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^bytes=(\d*)-(\d*)$").unwrap());
 
 pub async fn list(
     State(state): State<Arc<AppState>>,
@@ -20,10 +26,19 @@ pub async fn list(
     Query(query): Query<Value>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/images"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/images"),
+        Some(addr),
+    );
     let result: Result<Value, ApiError> = (|| async {
-        let page = js_parse_int(query.get("page").and_then(|v| v.as_str()).unwrap_or("")).unwrap_or(1).max(1);
-        let limit = js_parse_int(query.get("limit").and_then(|v| v.as_str()).unwrap_or("")).unwrap_or(20).clamp(1, 100);
+        let page = js_parse_int(query.get("page").and_then(|v| v.as_str()).unwrap_or(""))
+            .unwrap_or(1)
+            .max(1);
+        let limit = js_parse_int(query.get("limit").and_then(|v| v.as_str()).unwrap_or(""))
+            .unwrap_or(20)
+            .clamp(1, 100);
         let user = crate::auth::get_auth_user(&state, &headers);
         let site_url = media_service::resolve_site_url(&state, &headers);
 
@@ -34,12 +49,19 @@ pub async fn list(
             .iter()
             .map(|item| {
                 let mut resp = item.to_response(&site_url);
-                if !is_admin && (user.is_none() || item.owner_id.as_deref() != user.as_ref().map(|u| u.id.as_str())) {
+                if !is_admin
+                    && (user.is_none()
+                        || item.owner_id.as_deref() != user.as_ref().map(|u| u.id.as_str()))
+                {
                     resp["ownerName"] = json!("用户");
                     resp["uploadedBy"] = json!("用户");
                     resp["ownerId"] = Value::Null;
                     resp["apiKeyId"] = Value::Null;
-                    resp["uploadedByType"] = json!(if item.uploaded_by_type_norm() == "public" { "public" } else { "user" });
+                    resp["uploadedByType"] = json!(if item.uploaded_by_type_norm() == "public" {
+                        "public"
+                    } else {
+                        "user"
+                    });
                 }
                 resp
             })
@@ -79,7 +101,12 @@ pub async fn delete_media(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/images/:id"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/images/:id"),
+        Some(addr),
+    );
     let result: Result<Value, ApiError> = (|| async {
         let user = crate::auth::require_auth_user(&state, &headers, "/api/images/:id")?;
         media_service::soft_delete_media(&state, &id, &user)?;
@@ -102,7 +129,12 @@ pub async fn batch_delete(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/images/batch"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/images/batch"),
+        Some(addr),
+    );
     let result = batch_delete_inner(&state, &headers, body).await;
     match result {
         Ok(v) => respond(Ok(v), &req.url),
@@ -116,15 +148,22 @@ pub async fn batch_delete(
 
 async fn batch_delete_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Body) -> Api {
     let user = crate::auth::require_admin(state, headers, "/api/images/batch")?;
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
     if body.is_null() || !body.is_object() || body.is_array() {
         return Err(ApiError::bad_request("请求体格式错误"));
     }
-    let mut ids: Vec<String> = body
+    let ids: Vec<String> = body
         .get("ids")
         .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|i| i.as_str().map(|s| s.to_string())).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|i| i.as_str().map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_default();
     let ids = crate::routes::dedup_preserve_order(ids);
     if ids.len() > 200 {
@@ -148,11 +187,20 @@ pub async fn nsfw_list(
     Query(query): Query<Value>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/images/nsfw"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/images/nsfw"),
+        Some(addr),
+    );
     let result: Result<Value, ApiError> = (|| async {
         crate::auth::require_admin(&state, &headers, "/api/images/nsfw")?;
-        let page = js_parse_int(query.get("page").and_then(|v| v.as_str()).unwrap_or("")).unwrap_or(1).max(1);
-        let limit = js_parse_int(query.get("limit").and_then(|v| v.as_str()).unwrap_or("")).unwrap_or(20).clamp(1, 100);
+        let page = js_parse_int(query.get("page").and_then(|v| v.as_str()).unwrap_or(""))
+            .unwrap_or(1)
+            .max(1);
+        let limit = js_parse_int(query.get("limit").and_then(|v| v.as_str()).unwrap_or(""))
+            .unwrap_or(20)
+            .clamp(1, 100);
         let total = state.db.count_media_where("isNsfw = 1", &[]);
         let items = state.db.query_media(
             "SELECT * FROM media WHERE isNsfw = 1 ORDER BY uploadedAt DESC LIMIT ?1 OFFSET ?2",
@@ -163,7 +211,8 @@ pub async fn nsfw_list(
             .iter()
             .map(|item| {
                 let mut resp = item.to_response(&site_url);
-                resp["previewUrl"] = json!(format!("/api/images/preview/{}.{}", item.uuid, item.format));
+                resp["previewUrl"] =
+                    json!(format!("/api/images/preview/{}.{}", item.uuid, item.format));
                 resp["moderationCategories"] = item
                     .moderation_result
                     .as_ref()
@@ -202,14 +251,22 @@ pub async fn nsfw_clear(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/images/nsfw-clear"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/images/nsfw-clear"),
+        Some(addr),
+    );
     let result = nsfw_clear_inner(&state, &headers, body).await;
     respond(result, &req.url)
 }
 
 async fn nsfw_clear_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Body) -> Api {
     crate::auth::require_admin(state, headers, "/api/images/nsfw-clear")?;
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
     let revision = body.get("revision").and_then(|v| v.as_str());
     media_service::purge_confirmed(state, revision, "nsfw")
@@ -221,7 +278,12 @@ pub async fn unmark_nsfw(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/images/:id/unmark-nsfw"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/images/:id/unmark-nsfw"),
+        Some(addr),
+    );
     let result = unmark_nsfw_inner(&state, &headers, &id).await;
     match result {
         Ok(v) => respond(Ok(v), &req.url),
@@ -245,16 +307,21 @@ async fn unmark_nsfw_inner(state: &Arc<AppState>, headers: &HeaderMap, id: &str)
 
     let now = crate::utils::iso_now();
     let was_deleted = media.is_deleted;
-    let n = state.db.execute_media(
-        "UPDATE media SET isNsfw = 0, moderationStatus = 'unmarked_by_admin', moderationVersion = moderationVersion + 1,
-            unmarkedAt = ?2, unmarkedBy = ?3, updatedAt = ?2,
-            isDeleted = CASE WHEN ?4 = 1 THEN 0 ELSE isDeleted END,
-            deletedAt = CASE WHEN ?4 = 1 THEN NULL ELSE deletedAt END,
-            deletedBy = CASE WHEN ?4 = 1 THEN NULL ELSE deletedBy END
-         WHERE _id = ?1",
-        rusqlite::params![id, now, admin.username, was_deleted as i64],
-    );
-    let _ = n;
+    let n = state
+        .db
+        .try_execute_media(
+            "UPDATE media SET isNsfw = 0, moderationStatus = 'unmarked_by_admin', moderationVersion = moderationVersion + 1,
+                unmarkedAt = ?2, unmarkedBy = ?3, updatedAt = ?2,
+                isDeleted = CASE WHEN ?4 = 1 THEN 0 ELSE isDeleted END,
+                deletedAt = CASE WHEN ?4 = 1 THEN NULL ELSE deletedAt END,
+                deletedBy = CASE WHEN ?4 = 1 THEN NULL ELSE deletedBy END
+             WHERE _id = ?1",
+            rusqlite::params![id, now, admin.username, was_deleted as i64],
+        )
+        .map_err(|_| ApiError::internal("取消违规标记失败"))?;
+    if n == 0 {
+        return Err(ApiError::not_found("媒体不存在"));
+    }
     let _ = state.db.execute_tasks(
         "UPDATE moderation_tasks SET status = 'error', claimToken = NULL, error = '管理员已取消违规标记', updatedAt = ?2 WHERE imageId = ?1 AND status IN ('pending','processing','failed')",
         rusqlite::params![id, now],
@@ -277,7 +344,12 @@ pub async fn preview(
 ) -> Response {
     let headers = request.headers().clone();
     let _ = method;
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/images/preview"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/images/preview"),
+        Some(addr),
+    );
     let result = preview_inner(&state, &headers, &path, request).await;
     match result {
         Ok(resp) => resp,
@@ -290,10 +362,16 @@ pub async fn preview(
     }
 }
 
-async fn preview_inner(state: &Arc<AppState>, headers: &HeaderMap, path: &str, request: axum::extract::Request) -> Result<Response, ApiError> {
+async fn preview_inner(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    path: &str,
+    request: axum::extract::Request,
+) -> Result<Response, ApiError> {
     crate::auth::require_admin(state, headers, "/api/images/preview")?;
-    let re = regex::Regex::new(r"(?i)^([a-f0-9-]+)\.(\w+)$").unwrap();
-    let caps = re.captures(path).ok_or_else(|| ApiError::not_found("媒体不存在"))?;
+    let caps = RE_PREVIEW_PATH
+        .captures(path)
+        .ok_or_else(|| ApiError::not_found("媒体不存在"))?;
     let uuid = caps.get(1).unwrap().as_str();
     let ext = caps.get(2).unwrap().as_str();
 
@@ -301,7 +379,9 @@ async fn preview_inner(state: &Arc<AppState>, headers: &HeaderMap, path: &str, r
         .db
         .find_media_by_uuid(uuid)
         .ok_or_else(|| ApiError::not_found("媒体不存在"))?;
-    if crate::formats::normalize_extension(ext) != crate::formats::normalize_extension(&media.format) {
+    if crate::formats::normalize_extension(ext)
+        != crate::formats::normalize_extension(&media.format)
+    {
         return Err(ApiError::not_found("媒体不存在"));
     }
 
@@ -318,14 +398,16 @@ async fn preview_inner(state: &Arc<AppState>, headers: &HeaderMap, path: &str, r
     };
 
     // Range 解析（共享逻辑内联）
-    let range_header = headers.get("range").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let range_header = headers
+        .get("range")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let mut range: Option<(u64, u64)> = None;
     let mut status = axum::http::StatusCode::OK;
     let mut content_length = size;
     let mut invalid_range = false;
     if !range_header.is_empty() {
-        let re_range = regex::Regex::new(r"^bytes=(\d*)-(\d*)$").unwrap();
-        if let Some(caps) = re_range.captures(range_header) {
+        if let Some(caps) = RE_PREVIEW_RANGE.captures(range_header) {
             let start_s = caps.get(1).map(|c| c.as_str()).unwrap_or("");
             let end_s = caps.get(2).map(|c| c.as_str()).unwrap_or("");
             if start_s.is_empty() && end_s.is_empty() {
@@ -347,7 +429,11 @@ async fn preview_inner(state: &Arc<AppState>, headers: &HeaderMap, path: &str, r
     }
 
     let mut builder = axum::http::Response::builder()
-        .status(if invalid_range { axum::http::StatusCode::RANGE_NOT_SATISFIABLE } else { status })
+        .status(if invalid_range {
+            axum::http::StatusCode::RANGE_NOT_SATISFIABLE
+        } else {
+            status
+        })
         .header(header::CONTENT_TYPE, mime)
         .header(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")
         .header("X-Content-Type-Options", "nosniff")
@@ -362,8 +448,14 @@ async fn preview_inner(state: &Arc<AppState>, headers: &HeaderMap, path: &str, r
     builder = builder.header(header::CONTENT_LENGTH, content_length);
     if crate::formats::normalize_extension(ext) == "svg" {
         builder = builder
-            .header("Content-Disposition", format!("attachment; filename=\"{}.svg\"", media.uuid))
-            .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+            .header(
+                "Content-Disposition",
+                format!("attachment; filename=\"{}.svg\"", media.uuid),
+            )
+            .header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+            );
     }
 
     if request.method() == axum::http::Method::HEAD {
@@ -380,7 +472,8 @@ async fn preview_inner(state: &Arc<AppState>, headers: &HeaderMap, path: &str, r
             if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
                 return Err(ApiError::not_found("媒体文件不存在"));
             }
-            let reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> = Box::new(file.take(end - start + 1));
+            let reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> =
+                Box::new(file.take(end - start + 1));
             tokio_util::io::ReaderStream::new(reader)
         }
         None => {
@@ -399,7 +492,10 @@ fn compute(start_s: &str, end_s: &str, size: u64) -> (Option<u64>, Option<u64>) 
         Some(size.saturating_sub(suffix))
     };
     let end = if !start_s.is_empty() && !end_s.is_empty() {
-        end_s.parse::<u64>().ok().map(|e| std::cmp::min(size.saturating_sub(1), e))
+        end_s
+            .parse::<u64>()
+            .ok()
+            .map(|e| std::cmp::min(size.saturating_sub(1), e))
     } else {
         size.checked_sub(1)
     };

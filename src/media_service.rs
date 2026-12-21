@@ -1,6 +1,5 @@
 //! 媒体服务层（mediaService.js 对等）：resolveSiteUrl、validateMediaByConfig、createMediaRecord。
 
-use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -16,7 +15,11 @@ pub fn resolve_site_url(state: &AppState, headers: &axum::http::HeaderMap) -> St
     let site_url = state
         .db
         .get_setting("appSettings")
-        .and_then(|v| v.get("siteUrl").and_then(|s| s.as_str()).map(|s| s.to_string()))
+        .and_then(|v| {
+            v.get("siteUrl")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string())
+        })
         .unwrap_or_default();
     if !site_url.is_empty() {
         return site_url.trim_end_matches('/').to_string();
@@ -26,7 +29,11 @@ pub fn resolve_site_url(state: &AppState, headers: &axum::http::HeaderMap) -> St
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("http");
-        if xfp == "https" { "https" } else { "http" }
+        if xfp == "https" {
+            "https"
+        } else {
+            "http"
+        }
     } else {
         "http"
     };
@@ -34,8 +41,13 @@ pub fn resolve_site_url(state: &AppState, headers: &axum::http::HeaderMap) -> St
         .get("host")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("localhost");
-    let host: String = host.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == ':' || *c == '-').collect();
-    format!("{}://{}", protocol, host).trim_end_matches('/').to_string()
+    let host: String = host
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == ':' || *c == '-')
+        .collect();
+    format!("{}://{}", protocol, host)
+        .trim_end_matches('/')
+        .to_string()
 }
 
 /// 角色对应大小上限。
@@ -46,23 +58,16 @@ pub fn get_max_file_size_for_role(policy: &Value, role: &str) -> i64 {
         .unwrap_or(10 * 1024 * 1024)
 }
 
-#[derive(Debug)]
-pub struct ValidatedMedia {
-    pub extension: String,
-    pub media_type: String,
-    pub max_size: i64,
-}
-
 /// validateMediaByConfig：匿名门禁 → 扩展名白名单 → 类型识别 → MIME 精确匹配 → 角色限额 → 内容嗅探。
 pub fn validate_media_by_config(
-    state: &AppState,
+    _state: &AppState,
     file_name: &str,
     file_mime: &str,
     buffer: &[u8],
     role: &str,
     policy: &Value,
     allow_anonymous_upload: bool,
-) -> Result<ValidatedMedia, ApiError> {
+) -> Result<(), ApiError> {
     let extension = normalize_extension(&formats::get_extension(file_name));
     let media_type_by_ext = formats::media_type_by_extension(&extension);
     let declared_mime = formats::normalize_mime(file_mime);
@@ -75,10 +80,21 @@ pub fn validate_media_by_config(
     let allowed = policy
         .get("allowedExtensions")
         .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|e| e.as_str().map(|s| s.to_string())).collect::<Vec<_>>())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.as_str().map(|s| s.to_string()))
+                .collect::<Vec<_>>()
+        })
         .unwrap_or_default();
     if !allowed.contains(&extension) {
-        return Err(ApiError::bad_request(format!("不支持的媒体格式：{}", if extension.is_empty() { "unknown".to_string() } else { extension.clone() })));
+        return Err(ApiError::bad_request(format!(
+            "不支持的媒体格式：{}",
+            if extension.is_empty() {
+                "unknown".to_string()
+            } else {
+                extension.clone()
+            }
+        )));
     }
 
     if media_type_by_ext == "unknown" {
@@ -87,17 +103,29 @@ pub fn validate_media_by_config(
 
     // MIME 与扩展名精确匹配（declaredMime 空串跳过）
     if !declared_mime.is_empty() && declared_mime != expected_mime {
-        return Err(ApiError::bad_request(format!("文件扩展名与 MIME 类型不匹配（.{} 应为 {}）", extension, expected_mime)));
+        return Err(ApiError::bad_request(format!(
+            "文件扩展名与 MIME 类型不匹配（.{} 应为 {}）",
+            extension, expected_mime
+        )));
     }
 
     let max_size = get_max_file_size_for_role(policy, role);
     if buffer.len() as i64 > max_size {
-        return Err(ApiError::bad_request(format!("文件大小超过限制（最大 {}MB）", (max_size as f64 / 1024.0 / 1024.0).round() as i64)));
+        return Err(ApiError::bad_request(format!(
+            "文件大小超过限制（最大 {}MB）",
+            (max_size as f64 / 1024.0 / 1024.0).round() as i64
+        )));
     }
 
     // 内容嗅探：真实格式必须与声明一致（apng≡png 等价）
     let sniffed = crate::sniff::sniff_media_format(buffer, media_type_by_ext);
-    let fmt_equiv = |f: &str| -> String { if f == "apng" { "png".to_string() } else { f.to_string() } };
+    let fmt_equiv = |f: &str| -> String {
+        if f == "apng" {
+            "png".to_string()
+        } else {
+            f.to_string()
+        }
+    };
     let sniffed_equiv = sniffed.clone().map(|s| fmt_equiv(&s));
     let extension_equiv = fmt_equiv(&extension);
     let matches = match &sniffed_equiv {
@@ -106,20 +134,18 @@ pub fn validate_media_by_config(
     };
     if !matches {
         let detected = sniffed.unwrap_or_else(|| "无法识别".to_string());
-        return Err(ApiError::bad_request(format!("文件内容与声明的格式不符（检测到：{}，声明：{}）", detected, extension)));
+        return Err(ApiError::bad_request(format!(
+            "文件内容与声明的格式不符（检测到：{}，声明：{}）",
+            detected, extension
+        )));
     }
 
-    Ok(ValidatedMedia {
-        extension,
-        media_type: media_type_by_ext.to_string(),
-        max_size,
-    })
+    Ok(())
 }
 
 /// createMediaRecord 参数。
 pub struct CreateMediaParams<'a> {
     pub original_filename: &'a str,
-    pub mimetype: &'a str,
     pub buffer: &'a [u8],
     pub owner_id: Option<String>,
     pub owner_name: String,
@@ -133,66 +159,95 @@ pub struct CreateMediaParams<'a> {
     pub ip: String,
 }
 
-/// createMediaRecord：处理 → 落盘 → 元数据 → 记录入库 → 审核任务（失败 fail-close）。
+/// createMediaRecord：阻塞线程池执行图片压缩/转码/落盘 → 元数据 → 记录入库 → 审核任务（失败 fail-close）。
 /// 返回 (记录, buildMediaResponse 响应)。
 pub async fn create_media_record(
     state: &Arc<AppState>,
     site_url: &str,
     params: CreateMediaParams<'_>,
 ) -> Result<(Media, Value), ApiError> {
+    if !crate::formats::UPLOADED_BY_TYPES.contains(&params.uploaded_by_type) {
+        return Err(ApiError::bad_request(format!(
+            "无效的上传来源类型：{}",
+            params.uploaded_by_type
+        )));
+    }
+
     let extension = normalize_extension(&formats::get_extension(params.original_filename));
     let media_type = formats::media_type_by_extension(&extension).to_string();
     let original_name = formats::sanitize_original_name(
         params.original_filename,
-        if extension.is_empty() { &media_type } else { &extension },
+        if extension.is_empty() {
+            &media_type
+        } else {
+            &extension
+        },
     );
     let uuid = uuid_v4();
     let uuid2 = uuid_v4();
-
-    let mut buffer: Vec<u8> = params.buffer.to_vec();
-    let mut final_format = extension.clone();
-    let mut is_webp = false;
-    let (mut width, mut height, mut duration) = (0u32, 0u32, 0.0f64);
-
-    if media_type == "image" {
-        let (processed, fmt, webp) = crate::imageproc::process_image_with_config(params.buffer, &extension, &params.upload_config)?;
-        buffer = processed;
-        final_format = fmt;
-        is_webp = webp;
-        let (w, h) = crate::imageproc::get_image_metadata(&buffer);
-        width = w;
-        height = h;
-    }
-
-    let filename = format!("{}.{}", uuid, final_format);
     let uploads_dir = state.config.uploads_dir();
 
-    if !crate::formats::UPLOADED_BY_TYPES.contains(&params.uploaded_by_type) {
-        return Err(ApiError::bad_request(format!("无效的上传来源类型：{}", params.uploaded_by_type)));
-    }
+    // 图片压缩/转码与文件落盘放入 spawn_blocking，避免阻塞 Tokio 异步工作线程
+    let (buffer_len, final_format, is_webp, filename, path, mut width, mut height) = {
+        let raw_buf = params.buffer.to_vec();
+        let ext_clone = extension.clone();
+        let media_type_clone = media_type.clone();
+        let upload_cfg = params.upload_config.clone();
+        let uuid_clone = uuid.clone();
+        let uploads_dir_clone = uploads_dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<(usize, String, bool, String, std::path::PathBuf, u32, u32), ApiError> {
+            let mut buffer = raw_buf;
+            let mut final_format = ext_clone.clone();
+            let mut is_webp = false;
+            let (mut width, mut height) = (0u32, 0u32);
 
-    let path = crate::imageproc::save_uploaded_file(&buffer, &filename, &uploads_dir)?;
+            if media_type_clone == "image" {
+                let (processed, fmt, webp) =
+                    crate::imageproc::process_image_with_config(&buffer, &ext_clone, &upload_cfg)?;
+                buffer = processed;
+                final_format = fmt;
+                is_webp = webp;
+                let (w, h) = crate::imageproc::get_image_metadata(&buffer);
+                width = w;
+                height = h;
+            }
+            if ext_clone == "bmp" && buffer.len() >= 26 {
+                width = i32::from_le_bytes([buffer[18], buffer[19], buffer[20], buffer[21]]).unsigned_abs();
+                height = i32::from_le_bytes([buffer[22], buffer[23], buffer[24], buffer[25]]).unsigned_abs();
+            }
+            if ext_clone == "ico" && buffer.len() >= 8 {
+                width = if buffer[6] == 0 { 256 } else { buffer[6] as u32 };
+                height = if buffer[7] == 0 { 256 } else { buffer[7] as u32 };
+            }
 
+            let filename = format!("{}.{}", uuid_clone, final_format);
+            let path = crate::imageproc::save_uploaded_file(&buffer, &filename, &uploads_dir_clone)?;
+            Ok((buffer.len(), final_format, is_webp, filename, path, width, height))
+        })
+        .await
+        .map_err(|_| ApiError::internal("媒体处理任务异常中止"))??
+    };
+
+    let mut duration = 0.0f64;
     if media_type == "video" {
         let (w, h, d) = crate::imageproc::probe_video(&path).await;
         width = w;
         height = h;
         duration = d;
     }
-    // BMP/ICO 头部尺寸
-    if extension == "bmp" && buffer.len() >= 26 {
-        width = i32::from_le_bytes([buffer[18], buffer[19], buffer[20], buffer[21]]).unsigned_abs();
-        height = i32::from_le_bytes([buffer[22], buffer[23], buffer[24], buffer[25]]).unsigned_abs();
-    }
-    if extension == "ico" && buffer.len() >= 8 {
-        width = if buffer[6] == 0 { 256 } else { buffer[6] as u32 };
-        height = if buffer[7] == 0 { 256 } else { buffer[7] as u32 };
-    }
 
     let moderation_pending = params.enable_moderation && media_type == "image";
     let now = iso_now();
-    let normalized_owner_name = if params.owner_name.is_empty() { "匿名用户".to_string() } else { params.owner_name.clone() };
-    let normalized_owner_role = if params.owner_role.is_empty() { "anonymous".to_string() } else { params.owner_role.clone() };
+    let normalized_owner_name = if params.owner_name.is_empty() {
+        "匿名用户".to_string()
+    } else {
+        params.owner_name.clone()
+    };
+    let normalized_owner_role = if params.owner_role.is_empty() {
+        "anonymous".to_string()
+    } else {
+        params.owner_role.clone()
+    };
 
     let media = Media {
         id: uuid2,
@@ -202,7 +257,7 @@ pub async fn create_media_record(
         format: final_format.clone(),
         mime_type: formats::mime_by_extension(&final_format).to_string(),
         media_type,
-        size: buffer.len() as i64,
+        size: buffer_len as i64,
         width: width as i64,
         height: height as i64,
         duration,
@@ -223,8 +278,16 @@ pub async fn create_media_record(
         uploaded_at: now.clone(),
         updated_at: now,
         moderation_error: None,
-        moderation_status: if moderation_pending { "pending".to_string() } else { "skipped".to_string() },
-        moderation_result: if moderation_pending { None } else { Some(json!({ "skipped": true })) },
+        moderation_status: if moderation_pending {
+            "pending".to_string()
+        } else {
+            "skipped".to_string()
+        },
+        moderation_result: if moderation_pending {
+            None
+        } else {
+            Some(json!({ "skipped": true }))
+        },
         moderation_checked: !moderation_pending,
         moderation_version: 0,
         deleted_at: None,
@@ -242,7 +305,9 @@ pub async fn create_media_record(
     let mut record = media;
     // 审核任务创建失败 → moderationStatus: failed（fail-close）
     if record.moderation_status == "pending" {
-        if crate::moderation::create_task(state, &record.id, &record.uuid, &record.filename, 0).is_err() {
+        if crate::moderation::create_task(state, &record.id, &record.uuid, &record.filename, 0)
+            .is_err()
+        {
             record.moderation_status = "failed".to_string();
             state.db.execute_media(
                 "UPDATE media SET moderationStatus = 'failed' WHERE _id = ?1",
@@ -253,10 +318,6 @@ pub async fn create_media_record(
 
     let response = record.to_response(site_url);
     Ok((record, response))
-}
-
-pub fn upload_file_path(state: &AppState, filename: &str) -> std::path::PathBuf {
-    state.config.uploads_dir().join(filename)
 }
 
 // ============ 图墙与统计（listVisibleMedia / softDeleteMedia / getMediaStats） ============
@@ -326,7 +387,11 @@ pub fn list_visible_media(
             if let Ok(total) = cached["total"].as_i64().ok_or(0) {
                 let items: Vec<crate::models::Media> = cached["items"]
                     .as_array()
-                    .map(|arr| arr.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                            .collect()
+                    })
                     .unwrap_or_default();
                 return (total, items);
             }
@@ -334,7 +399,8 @@ pub fn list_visible_media(
     }
 
     let (where_sql, params) = viewer.where_sql();
-    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+    let param_refs: Vec<&dyn rusqlite::ToSql> =
+        params.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
     let total = state.db.count_media_where(&where_sql, &param_refs);
     let sql = format!(
         "SELECT * FROM media WHERE {} ORDER BY uploadedAt DESC, _id DESC LIMIT ?{} OFFSET ?{}",
@@ -342,10 +408,16 @@ pub fn list_visible_media(
         param_refs.len() + 1,
         param_refs.len() + 2
     );
-    let mut sql_params: Vec<Box<dyn rusqlite::ToSql>> = params.into_iter().map(|s| Box::new(s) as Box<dyn rusqlite::ToSql>).collect();
+    let mut sql_params: Vec<Box<dyn rusqlite::ToSql>> = params
+        .into_iter()
+        .map(|s| Box::new(s) as Box<dyn rusqlite::ToSql>)
+        .collect();
     sql_params.push(Box::new(limit));
     sql_params.push(Box::new((page - 1) * limit));
-    let param_refs2: Vec<&dyn rusqlite::ToSql> = sql_params.iter().map(|b| b.as_ref() as &dyn rusqlite::ToSql).collect();
+    let param_refs2: Vec<&dyn rusqlite::ToSql> = sql_params
+        .iter()
+        .map(|b| b.as_ref() as &dyn rusqlite::ToSql)
+        .collect();
     let items = state.db.query_media(&sql, &param_refs2);
 
     if cacheable {
@@ -373,7 +445,8 @@ pub fn soft_delete_media(state: &AppState, id: &str, user: &AuthUser) -> Result<
     }
 
     let now = iso_now();
-    let had_pending_moderation = media.moderation_status == "pending" || media.moderation_status == "failed";
+    let had_pending_moderation =
+        media.moderation_status == "pending" || media.moderation_status == "failed";
     let (status_update, checked_update, version_bump) = if media.moderation_status == "pending" {
         (Some("failed"), Some(false), true)
     } else if media.moderation_status == "failed" {
@@ -384,18 +457,23 @@ pub fn soft_delete_media(state: &AppState, id: &str, user: &AuthUser) -> Result<
     let _ = status_update;
     let _ = checked_update;
 
-    let n = state.db.execute_media(
-        "UPDATE media SET isDeleted = 1, deletedAt = ?2, deletedBy = ?3, updatedAt = ?2,
-            moderationStatus = CASE WHEN ?4 = 1 THEN 'failed' ELSE moderationStatus END,
-            moderationChecked = CASE WHEN ?4 = 1 THEN 0 ELSE moderationChecked END,
-            moderationVersion = CASE WHEN ?5 = 1 THEN moderationVersion + 1 ELSE moderationVersion END
-         WHERE _id = ?1",
-        rusqlite::params![
-            id, now, user.username,
-            (media.moderation_status == "pending") as i64,
-            version_bump as i64,
-        ],
-    );
+    let n = state
+        .db
+        .try_execute_media(
+            "UPDATE media SET isDeleted = 1, deletedAt = ?2, deletedBy = ?3, updatedAt = ?2,
+                moderationStatus = CASE WHEN ?4 = 1 THEN 'failed' ELSE moderationStatus END,
+                moderationChecked = CASE WHEN ?4 = 1 THEN 0 ELSE moderationChecked END,
+                moderationVersion = CASE WHEN ?5 = 1 THEN moderationVersion + 1 ELSE moderationVersion END
+             WHERE _id = ?1",
+            rusqlite::params![
+                id,
+                now,
+                user.username,
+                (media.moderation_status == "pending") as i64,
+                version_bump as i64,
+            ],
+        )
+        .map_err(|_| ApiError::internal("删除失败"))?;
     if n == 0 {
         return Err(ApiError::internal("删除失败"));
     }
@@ -410,7 +488,11 @@ pub fn soft_delete_media(state: &AppState, id: &str, user: &AuthUser) -> Result<
 }
 
 /// batchSoftDeleteMedia：逐条软删，聚合 {deletedCount, errors}。
-pub fn batch_soft_delete_media(state: &AppState, ids: &[String], user: &AuthUser) -> (i64, Vec<serde_json::Value>) {
+pub fn batch_soft_delete_media(
+    state: &AppState,
+    ids: &[String],
+    user: &AuthUser,
+) -> (i64, Vec<serde_json::Value>) {
     let mut deleted = 0i64;
     let mut errors = Vec::new();
     for id in ids {
@@ -431,7 +513,11 @@ pub fn remove_media_version(
     require_nsfw: bool,
 ) -> Result<bool, ApiError> {
     let mut where_clause = String::from("_id = ?1 AND filename = ?2 AND updatedAt = ?3");
-    let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(item.id.clone()), Box::new(item.filename.clone()), Box::new(item.updated_at.clone())];
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![
+        Box::new(item.id.clone()),
+        Box::new(item.filename.clone()),
+        Box::new(item.updated_at.clone()),
+    ];
     if require_deleted {
         where_clause.push_str(" AND isDeleted = 1");
     }
@@ -444,22 +530,42 @@ pub fn remove_media_version(
     }
     let sql = format!("DELETE FROM media WHERE {}", where_clause);
     let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
-    let removed = state.db.execute_media(&sql, &refs) > 0;
+    let removed = state
+        .db
+        .try_execute_media(&sql, &refs)
+        .map_err(|_| ApiError::internal("删除媒体记录失败"))?
+        > 0;
     if !removed {
         return Ok(false);
     }
     match std::fs::remove_file(state.config.uploads_dir().join(&item.filename)) {
         Ok(()) => {
-            // 级联清理审核任务
             let _ = state.db.execute_tasks(
                 "DELETE FROM moderation_tasks WHERE imageId = ?1",
                 rusqlite::params![item.id],
             );
-            let _ = crate::imageproc::delete_media_file(&item.filename, &state.config.uploads_dir(), &state.config.cache_dir());
+            let _ = crate::imageproc::delete_media_file(
+                &item.filename,
+                &state.config.uploads_dir(),
+                &state.config.cache_dir(),
+            );
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // 文件已不存在：允许清理残余记录与缓存（与 Node existsSync 语义一致）
+            let _ = state.db.execute_tasks(
+                "DELETE FROM moderation_tasks WHERE imageId = ?1",
+                rusqlite::params![item.id],
+            );
+            let _ = crate::imageproc::delete_media_file(
+                &item.filename,
+                &state.config.uploads_dir(),
+                &state.config.cache_dir(),
+            );
             Ok(true)
         }
         Err(e) => {
-            // 回插记录，保持视图一致
+            // 真实 IO/权限失败：回插记录，保持视图一致
             state.db.reinsert_media(item);
             Err(ApiError::internal(format!("删除文件失败: {}", e)))
         }
@@ -492,31 +598,30 @@ pub fn purge_confirmed(
     }))
 }
 
-/// getMediaStats：全表统计（NSFW 率仅计 moderationStatus=completed）。
-pub fn get_media_stats(state: &AppState) -> serde_json::Value {
-    let total_size = state.db.media_scalar_i64("SUM(size)", &[]);
-    let deleted_size = state.db.media_scalar_i64("CASE WHEN isDeleted = 1 THEN size ELSE 0 END", &[]);
-    let deleted_media = state.db.count_media_where("isDeleted = 1", &[]);
-    let moderated = state.db.count_media_where("moderationStatus = 'completed'", &[]);
-    let nsfw = state.db.count_media_where("isNsfw = 1", &[]);
-    let nsfw_rate = if moderated > 0 {
-        let ratio = nsfw as f64 / moderated as f64 * 100.0;
+/// getMediaStats：单次聚合统计（NSFW 率仅计 moderationStatus=completed）。
+pub fn get_media_stats(state: &AppState) -> Result<serde_json::Value, ApiError> {
+    let agg = state
+        .db
+        .try_media_stats_agg()
+        .map_err(|_| ApiError::internal("获取统计数据失败"))?;
+    let nsfw_rate = if agg.moderated > 0 {
+        let ratio = agg.nsfw as f64 / agg.moderated as f64 * 100.0;
         (ratio * 100.0).round() / 100.0
     } else {
         0.0
     };
-    json!({
-        "totalImages": state.db.count_media_where("isDeleted = 0", &[]),
-        "publicImages": state.db.count_media_where("isDeleted = 0 AND visibility = 'public'", &[]),
-        "privateImages": state.db.count_media_where("isDeleted = 0 AND visibility = 'private'", &[]),
-        "imageCount": state.db.count_media_where("isDeleted = 0 AND mediaType != 'video'", &[]),
-        "videoCount": state.db.count_media_where("isDeleted = 0 AND mediaType = 'video'", &[]),
-        "totalSize": total_size,
-        "activeSize": total_size - deleted_size,
-        "deletedSize": deleted_size,
-        "deletedImagesCount": deleted_media,
-        "moderatedImagesCount": moderated,
-        "nsfwImagesCount": nsfw,
+    Ok(json!({
+        "totalImages": agg.total_images,
+        "publicImages": agg.public_images,
+        "privateImages": agg.private_images,
+        "imageCount": agg.image_count,
+        "videoCount": agg.video_count,
+        "totalSize": agg.total_size,
+        "activeSize": agg.total_size - agg.deleted_size,
+        "deletedSize": agg.deleted_size,
+        "deletedImagesCount": agg.deleted_media,
+        "moderatedImagesCount": agg.moderated,
+        "nsfwImagesCount": agg.nsfw,
         "nsfwRate": crate::utils::normalize_json_numbers(json!(nsfw_rate)),
-    })
+    }))
 }

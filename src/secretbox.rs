@@ -20,7 +20,9 @@ fn b64_encode(data: &[u8]) -> String {
 }
 
 fn b64_decode(data: &str) -> Result<Vec<u8>, ()> {
-    base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| ())
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|_| ())
 }
 
 fn master_key(state: &AppState) -> Result<Vec<u8>, ApiError> {
@@ -47,8 +49,13 @@ fn master_key(state: &AppState) -> Result<Vec<u8>, ApiError> {
     }
     // scryptSync(source, 'oneimg-secret-box', 32)：Node 默认 N=16384, r=8, p=1
     let mut key = [0u8; 32];
-    scrypt::scrypt(source.as_bytes(), b"oneimg-secret-box", &scrypt::Params::new(14, 8, 1, 32).unwrap(), &mut key)
-        .map_err(|_| ApiError::internal("密钥派生失败"))?;
+    scrypt::scrypt(
+        source.as_bytes(),
+        b"oneimg-secret-box",
+        &scrypt::Params::new(14, 8, 1, 32).unwrap(),
+        &mut key,
+    )
+    .map_err(|_| ApiError::internal("密钥派生失败"))?;
     let key = key.to_vec();
     *KEY_CACHE.lock().unwrap() = Some((source, key.clone()));
     Ok(key)
@@ -72,7 +79,13 @@ pub fn encrypt_secret(state: &AppState, plain: &str) -> Result<String, ApiError>
         .encrypt(nonce, plain.as_bytes())
         .map_err(|_| ApiError::internal("加密失败"))?;
     let (ct, tag) = ciphertext.split_at(ciphertext.len() - 16);
-    Ok(format!("{}{}:{}:{}", MARKER, b64_encode(&nonce_bytes), b64_encode(tag), b64_encode(ct)))
+    Ok(format!(
+        "{}{}:{}:{}",
+        MARKER,
+        b64_encode(&nonce_bytes),
+        b64_encode(tag),
+        b64_encode(ct)
+    ))
 }
 
 pub fn decrypt_secret(state: &AppState, stored: &str) -> Result<String, ApiError> {
@@ -89,9 +102,15 @@ pub fn decrypt_secret(state: &AppState, stored: &str) -> Result<String, ApiError
     if payload.len() != 3 {
         return Err(ApiError::internal("无法读取已有通知配置，请核对外置密钥"));
     }
-    let iv = b64_decode(payload[0]).map_err(|_| ApiError::internal("无法读取已有通知配置，请核对外置密钥"))?;
-    let tag = b64_decode(payload[1]).map_err(|_| ApiError::internal("无法读取已有通知配置，请核对外置密钥"))?;
-    let ct = b64_decode(payload[2]).map_err(|_| ApiError::internal("无法读取已有通知配置，请核对外置密钥"))?;
+    let iv = b64_decode(payload[0])
+        .map_err(|_| ApiError::internal("无法读取已有通知配置，请核对外置密钥"))?;
+    let tag = b64_decode(payload[1])
+        .map_err(|_| ApiError::internal("无法读取已有通知配置，请核对外置密钥"))?;
+    let ct = b64_decode(payload[2])
+        .map_err(|_| ApiError::internal("无法读取已有通知配置，请核对外置密钥"))?;
+    if iv.len() != 12 || tag.len() != 16 {
+        return Err(ApiError::internal("无法读取已有通知配置，请核对外置密钥"));
+    }
     let mut combined = ct;
     combined.extend_from_slice(&tag);
     let nonce = Nonce::from_slice(&iv);
@@ -110,25 +129,29 @@ pub fn mask_secret(value: &str) -> String {
     if chars.len() <= 4 {
         return "****".to_string();
     }
-    format!("****{}", chars[chars.len() - 4..].iter().collect::<String>())
+    format!(
+        "****{}",
+        chars[chars.len() - 4..].iter().collect::<String>()
+    )
 }
 
-/// isMaskedSecret：'****' 或 /^\\*{4}.{1,4}$/（空串不是掩码——允许清空）。
+/// isMaskedSecret：'****' 或 /^\*{4}.{1,4}$/（按 Unicode 字符数计数，支持含中文密钥的掩码；空串不是掩码）。
 pub fn is_masked_secret(value: &str) -> bool {
-    value == "****" || {
-        let bytes = value.as_bytes();
-        bytes.len() >= 4
-            && bytes.len() <= 8
-            && bytes[..4] == *b"****"
-            && !value[4..].is_empty()
+    if value == "****" {
+        return true;
     }
+    if let Some(rest) = value.strip_prefix("****") {
+        let len = rest.chars().count();
+        return (1..=4).contains(&len);
+    }
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn test_state() -> crate::state::AppState {
+    fn test_state() -> (tempfile::TempDir, crate::state::AppState) {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::db::Db::open(dir.path());
         let mut config = crate::config::Config::from_env();
@@ -136,12 +159,12 @@ mod tests {
         config.jwt_secret = Some("test-secret".into());
         config.oneimg_secret_key = Some("oneimg-test-key".into());
         config.trust_proxy = false;
-        crate::state::AppState::new(config, db)
+        (dir, crate::state::AppState::new(config, db))
     }
 
     #[test]
     fn test_secretbox_roundtrip() {
-        let state = test_state();
+        let (_dir, state) = test_state();
         let plain = "E2EMask-Test-9999";
         let encrypted = encrypt_secret(&state, plain).unwrap();
         assert!(encrypted.starts_with("enc:v1:"));
@@ -150,19 +173,28 @@ mod tests {
         assert_eq!(parts.len(), 3, "iv:tag:ct 三段");
         assert_eq!(b64_decode(parts[0]).unwrap().len(), 12, "IV 12 字节");
         assert_eq!(b64_decode(parts[1]).unwrap().len(), 16, "tag 16 字节");
-        assert_eq!(decrypt_secret(&state, &encrypted).unwrap(), plain, "解密往返");
+        assert_eq!(
+            decrypt_secret(&state, &encrypted).unwrap(),
+            plain,
+            "解密往返"
+        );
         // 明文兼容
-        assert_eq!(decrypt_secret(&state, "plaintext-value").unwrap(), "plaintext-value");
+        assert_eq!(
+            decrypt_secret(&state, "plaintext-value").unwrap(),
+            "plaintext-value"
+        );
         // 空串
         assert_eq!(encrypt_secret(&state, "").unwrap(), "");
         assert_eq!(decrypt_secret(&state, "").unwrap(), "");
         // 幂等：已加密不再二次加密
         assert_eq!(encrypt_secret(&state, &encrypted).unwrap(), encrypted);
+        // 畸形短 IV / 短 tag 返回 Err 而非 panic
+        assert!(decrypt_secret(&state, "enc:v1:AAAA:BBBB:CCCC").is_err());
     }
 
     #[test]
     fn test_secretbox_key_change_fails() {
-        let state = test_state();
+        let (_dir, state) = test_state();
         let encrypted = encrypt_secret(&state, "topsecret").unwrap();
         let mut config2 = crate::config::Config::from_env();
         let dir = tempfile::tempdir().unwrap();
@@ -171,7 +203,10 @@ mod tests {
         config2.oneimg_secret_key = Some("different-key".into());
         let db2 = crate::db::Db::open(dir.path());
         let state2 = crate::state::AppState::new(config2, db2);
-        assert!(decrypt_secret(&state2, &encrypted).is_err(), "换密钥应解密失败");
+        assert!(
+            decrypt_secret(&state2, &encrypted).is_err(),
+            "换密钥应解密失败"
+        );
     }
 
     #[test]
@@ -184,6 +219,10 @@ mod tests {
         assert!(is_masked_secret("****"));
         assert!(is_masked_secret("****9999"));
         assert!(is_masked_secret("****ab"));
+        assert!(
+            is_masked_secret(&mask_secret("测试密钥一二三四")),
+            "中文掩码也应正确识别"
+        );
         assert!(!is_masked_secret(""));
         assert!(!is_masked_secret("abcde"));
         assert!(!is_masked_secret("*********")); // 9 星不是（JS: \*{4}.{1,4} 共 5-8 字符）

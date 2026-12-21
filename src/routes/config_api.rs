@@ -31,14 +31,21 @@ pub async fn get_public(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/config/public"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/config/public"),
+        Some(addr),
+    );
     let result: Result<Value, ApiError> = (|| async {
         let user = crate::auth::get_auth_user(&state, &headers);
         let is_admin = user.as_ref().map(|u| u.is_admin()).unwrap_or(false);
         let policy_value = policy::get_upload_policy(&state.db);
         let view = flat_view(&policy_value);
         if !is_admin {
-            return Ok(json!({ "success": true, "data": { "allowConcurrent": view["allowConcurrent"] } }));
+            return Ok(
+                json!({ "success": true, "data": { "allowConcurrent": view["allowConcurrent"] } }),
+            );
         }
         Ok(json!({ "success": true, "data": view }))
     })()
@@ -59,7 +66,12 @@ pub async fn put_public(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/config/public"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/config/public"),
+        Some(addr),
+    );
     let result = put_public_inner(&state, &headers, body).await;
     match result {
         Ok(v) => respond(Ok(v), &req.url),
@@ -73,7 +85,10 @@ pub async fn put_public(
 
 async fn put_public_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Body) -> Api {
     crate::auth::require_admin(state, headers, "/api/config/public")?;
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
     if body.is_null() || !body.is_object() || body.is_array() {
         return Err(ApiError::bad_request("请求体格式错误"));
@@ -109,7 +124,9 @@ async fn put_public_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Body
             }
             let mut new_cs = policy::default_content_safety_config();
             // 现值浅覆盖
-            if let (Some(target), Some(cur)) = (new_cs.as_object_mut(), current["contentSafety"].as_object()) {
+            if let (Some(target), Some(cur)) =
+                (new_cs.as_object_mut(), current["contentSafety"].as_object())
+            {
                 for (k, v) in cur {
                     target.insert(k.clone(), v.clone());
                 }
@@ -121,7 +138,9 @@ async fn put_public_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Body
             }
             if let Some(auto) = cs.get("autoBlacklistIp") {
                 new_cs["autoBlacklistIp"] = json!(auto.as_bool().unwrap_or(
-                    current["contentSafety"]["autoBlacklistIp"].as_bool().unwrap_or(false)
+                    current["contentSafety"]["autoBlacklistIp"]
+                        .as_bool()
+                        .unwrap_or(false)
                 ));
             } else {
                 new_cs["autoBlacklistIp"] = current["contentSafety"]["autoBlacklistIp"].clone();
@@ -167,7 +186,12 @@ pub async fn get_private(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/config/private"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/config/private"),
+        Some(addr),
+    );
     let result: Result<Value, ApiError> = (|| async {
         crate::auth::require_admin(&state, &headers, "/api/config/private")?;
         let policy_value = policy::get_upload_policy(&state.db);
@@ -200,7 +224,12 @@ pub async fn put_private(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/config/private"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/config/private"),
+        Some(addr),
+    );
     let result = put_private_inner(&state, &headers, body).await;
     match result {
         Ok(v) => respond(Ok(v), &req.url),
@@ -214,8 +243,14 @@ pub async fn put_private(
 
 async fn put_private_inner(state: &Arc<AppState>, headers: &HeaderMap, body: Body) -> Api {
     crate::auth::require_admin(state, headers, "/api/config/private")?;
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
+    if body.is_null() || !body.is_object() || body.is_array() {
+        return Err(ApiError::bad_request("请求体格式错误"));
+    }
 
     let current = policy::get_upload_policy(&state.db);
     let rate_limit = body.get("rateLimit").and_then(|v| v.as_f64());

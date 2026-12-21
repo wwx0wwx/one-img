@@ -16,7 +16,7 @@
 //! cache-control no-cache。缩进与 JSON.stringify(body, null, 2) 一致。
 
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use serde_json::{json, Value};
 
 /// 业务错误（对应 createError({statusCode, message})）。
@@ -31,12 +31,24 @@ pub struct ApiError {
 
 impl ApiError {
     pub fn new(status: u16, message: impl Into<String>) -> Self {
-        ApiError { status, message: message.into(), status_message: None }
+        ApiError {
+            status,
+            message: message.into(),
+            status_message: None,
+        }
     }
 
     /// h3 内部错误形态（如 readBody 的 400 "Bad Request"）。
-    pub fn with_status_message(status: u16, status_message: &str, message: impl Into<String>) -> Self {
-        ApiError { status, message: message.into(), status_message: Some(status_message.to_string()) }
+    pub fn with_status_message(
+        status: u16,
+        status_message: &str,
+        message: impl Into<String>,
+    ) -> Self {
+        ApiError {
+            status,
+            message: message.into(),
+            status_message: Some(status_message.to_string()),
+        }
     }
 
     pub fn bad_request(message: impl Into<String>) -> Self {
@@ -100,37 +112,18 @@ pub fn render_error(err: &ApiError, url: &str) -> Response {
         .header("x-content-type-options", "nosniff")
         .header("x-frame-options", "DENY")
         .header("referrer-policy", "no-referrer")
-        .header("content-security-policy", "script-src 'none'; frame-ancestors 'none';")
+        .header(
+            "content-security-policy",
+            "script-src 'none'; frame-ancestors 'none';",
+        )
         .header(header::CACHE_CONTROL, "no-cache")
-        .body(axum::body::Body::from(serde_json::to_string_pretty(&body).unwrap_or_default()))
+        .body(axum::body::Body::from(
+            serde_json::to_string_pretty(&body).unwrap_or_default(),
+        ))
         .unwrap()
 }
 
 // ---------- 成功包络 ----------
-
-pub fn ok_json(value: Value) -> Response {
-    into_json_response(value)
-}
-
-/// `{ success: true }`
-pub fn ok() -> Value {
-    json!({ "success": true })
-}
-
-/// `{ success: true, message }`
-pub fn ok_msg(message: &str) -> Value {
-    json!({ "success": true, "message": message })
-}
-
-/// `{ success: true, message, data }`
-pub fn ok_msg_data(message: &str, data: Value) -> Value {
-    json!({ "success": true, "message": message, "data": data })
-}
-
-/// `{ success: true, data }`
-pub fn ok_data(data: Value) -> Value {
-    json!({ "success": true, "data": data })
-}
 
 pub fn into_json_response(value: Value) -> Response {
     let body = serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string());

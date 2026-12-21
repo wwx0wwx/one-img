@@ -5,8 +5,8 @@ pub const IMAGE_FORMATS: &[&str] = &[
 ];
 pub const VIDEO_FORMATS: &[&str] = &["mp4", "webm", "mov"];
 pub const ALL_MEDIA_FORMATS: &[&str] = &[
-    "jpeg", "jpg", "png", "gif", "webp", "avif", "svg", "bmp", "ico", "apng", "tiff", "tif",
-    "mp4", "webm", "mov",
+    "jpeg", "jpg", "png", "gif", "webp", "avif", "svg", "bmp", "ico", "apng", "tiff", "tif", "mp4",
+    "webm", "mov",
 ];
 
 /// normalizeExtension 后的全格式集合（Set 语义）。
@@ -56,14 +56,22 @@ pub fn mime_by_extension(ext: &str) -> &'static str {
 
 /// extensionFromMime：image/jpg 特例 → jpg；image/vnd.microsoft.icon → ico；反查表。
 pub fn extension_from_mime(mime_raw: &str) -> String {
-    let mime = mime_raw.split(';').next().unwrap_or("").trim().to_lowercase();
+    let mime = mime_raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
     if mime == "image/jpg" {
         return "jpg".to_string();
     }
     if mime == "image/vnd.microsoft.icon" {
         return "ico".to_string();
     }
-    for key in ["jpg", "jpeg", "png", "gif", "webp", "avif", "svg", "bmp", "ico", "apng", "tiff", "tif", "mp4", "webm", "mov"] {
+    for key in [
+        "jpg", "jpeg", "png", "gif", "webp", "avif", "svg", "bmp", "ico", "apng", "tiff", "tif",
+        "mp4", "webm", "mov",
+    ] {
         if let Some(m) = mime_by_ext_raw(key) {
             if m == mime {
                 return normalize_extension(key);
@@ -75,14 +83,6 @@ pub fn extension_from_mime(mime_raw: &str) -> String {
 
 /// 上传来源枚举（uploadedByType 合法取值）。
 pub const UPLOADED_BY_TYPES: &[&str] = &["public", "user", "api-key", "url", "url-api-key"];
-
-pub fn normalize_uploaded_by_type(value: &str) -> String {
-    if UPLOADED_BY_TYPES.contains(&value) {
-        value.to_string()
-    } else {
-        "user".to_string()
-    }
-}
 
 /// path.extname(name).toLowerCase().replace('.', '')。
 pub fn get_extension(filename: &str) -> String {
@@ -113,7 +113,12 @@ pub fn media_type_by_extension(ext: &str) -> &'static str {
 
 /// getMediaTypeByMime：仅看大类前缀。
 pub fn media_type_by_mime(mime_raw: &str) -> &'static str {
-    let normalized = mime_raw.split(';').next().unwrap_or("").trim().to_lowercase();
+    let normalized = mime_raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
     if normalized.starts_with("image/") {
         "image"
     } else if normalized.starts_with("video/") {
@@ -125,7 +130,12 @@ pub fn media_type_by_mime(mime_raw: &str) -> &'static str {
 
 /// 宽容 MIME 归一化（mediaService.normalizeMime）。
 pub fn normalize_mime(mime_raw: &str) -> String {
-    let normalized = mime_raw.split(';').next().unwrap_or("").trim().to_lowercase();
+    let normalized = mime_raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
     match normalized.as_str() {
         "image/jpg" => "image/jpeg".to_string(),
         "image/x-icon" | "image/vnd.microsoft.icon" => "image/x-icon".to_string(),
@@ -137,9 +147,17 @@ pub fn normalize_mime(mime_raw: &str) -> String {
 pub fn sanitize_original_name(filename: &str, fallback_ext: &str) -> String {
     let ext = normalize_extension(&{
         let e = get_extension(filename);
-        if e.is_empty() { fallback_ext.to_string() } else { e }
+        if e.is_empty() {
+            fallback_ext.to_string()
+        } else {
+            e
+        }
     });
-    let basename = if !filename.is_empty() { filename } else { "file" };
+    let basename = if !filename.is_empty() {
+        filename
+    } else {
+        "file"
+    };
     let replaced: String = basename
         .chars()
         .map(|c| {
@@ -178,13 +196,22 @@ pub fn sanitize_original_name(filename: &str, fallback_ext: &str) -> String {
 }
 
 fn is_name_char(c: char) -> bool {
-    c == '_' || c == '.' || c == '-' || c.is_ascii_alphanumeric() || ('\u{4e00}'..='\u{9fa5}').contains(&c)
+    c == '_'
+        || c == '.'
+        || c == '-'
+        || c.is_ascii_alphanumeric()
+        || ('\u{4e00}'..='\u{9fa5}').contains(&c)
 }
 
 /// nameFromUrl：MIME 优先于 URL 扩展名。
 pub fn name_from_url(url: &url::Url, mime_type: &str) -> String {
     let path_segments: Vec<&str> = url.path().split('/').collect();
-    let raw_name = path_segments.last().copied().filter(|s| !s.is_empty()).unwrap_or("remote").to_string();
+    let raw_name = path_segments
+        .last()
+        .copied()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("remote")
+        .to_string();
 
     let mime_ext = extension_from_mime(mime_type);
 
@@ -205,7 +232,10 @@ pub fn name_from_url(url: &url::Url, mime_type: &str) -> String {
     };
 
     if !mime_ext.is_empty() {
-        let url_ext = ext_match.as_ref().map(|(_, e)| e.clone()).unwrap_or_default();
+        let url_ext = ext_match
+            .as_ref()
+            .map(|(_, e)| e.clone())
+            .unwrap_or_default();
         let mime_ok = crate::formats::media_formats_normalized();
         if url_ext.is_empty()
             || !mime_ok.contains(&url_ext)
@@ -215,7 +245,11 @@ pub fn name_from_url(url: &url::Url, mime_type: &str) -> String {
                 Some((tail, _)) => raw_name[..raw_name.len() - tail.len()].to_string(),
                 None => raw_name.clone(),
             };
-            let stem = if stem.is_empty() { "remote".to_string() } else { stem };
+            let stem = if stem.is_empty() {
+                "remote".to_string()
+            } else {
+                stem
+            };
             return format!("{}.{}", stem, mime_ext);
         }
         return raw_name;

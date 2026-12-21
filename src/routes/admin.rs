@@ -16,7 +16,8 @@ const PATH_USERNAME: &str = "/api/admin/username";
 
 /// JS /[\u0000-\u001f\u007f<>]/
 fn has_forbidden_username_char(s: &str) -> bool {
-    s.chars().any(|c| (('\u{0}'..='\u{1f}').contains(&c)) || c == '\u{7f}' || c == '<' || c == '>')
+    s.chars()
+        .any(|c| (('\u{0}'..='\u{1f}').contains(&c)) || c == '\u{7f}' || c == '<' || c == '>')
 }
 
 pub async fn put_password(
@@ -25,15 +26,27 @@ pub async fn put_password(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/admin/password"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/admin/password"),
+        Some(addr),
+    );
     let result = put_password_inner(&state, &headers, body).await;
     respond(result, &req.url)
 }
 
-async fn put_password_inner(state: &Arc<AppState>, headers: &HeaderMap, body: axum::body::Body) -> Api {
+async fn put_password_inner(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    body: axum::body::Body,
+) -> Api {
     let user = crate::auth::require_auth_user(state, headers, PATH_PASSWORD)?;
 
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
     if body.is_null() || !body.is_object() || body.is_array() {
         return Err(ApiError::bad_request("请求体格式错误"));
@@ -77,15 +90,23 @@ async fn put_password_inner(state: &Arc<AppState>, headers: &HeaderMap, body: ax
         .map_err(|_| ApiError::internal("修改密码失败"))?;
 
     // 显式 tokenVersion +1：撤销所有旧 token；requirePasswordChange 关闭
-    state
-        .db
-        .update_user_set(&user.id, None, Some(&hashed), None, None, Some(false), Some(user.token_version.max(1) + 1), None)?;
+    state.db.update_user_set(
+        &user.id,
+        None,
+        Some(&hashed),
+        None,
+        None,
+        Some(false),
+        Some(user.token_version.max(1) + 1),
+        None,
+    )?;
 
     let updated = state
         .db
         .find_user_by_id(&user.id)
         .ok_or_else(|| ApiError::internal("修改密码失败"))?;
-    let token = crate::auth::generate_token(state, &updated).map_err(|_| ApiError::internal("修改密码失败"))?;
+    let token = crate::auth::generate_token(state, &updated)
+        .map_err(|_| ApiError::internal("修改密码失败"))?;
 
     Ok(json!({
         "success": true,
@@ -100,15 +121,27 @@ pub async fn put_username(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    let req = ctx(&state, &headers, &axum::http::Uri::from_static("/api/admin/username"), Some(addr));
+    let req = ctx(
+        &state,
+        &headers,
+        &axum::http::Uri::from_static("/api/admin/username"),
+        Some(addr),
+    );
     let result = put_username_inner(&state, &headers, body).await;
     respond(result, &req.url)
 }
 
-async fn put_username_inner(state: &Arc<AppState>, headers: &HeaderMap, body: axum::body::Body) -> Api {
+async fn put_username_inner(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    body: axum::body::Body,
+) -> Api {
     let user = crate::auth::require_auth_user(state, headers, PATH_USERNAME)?;
 
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let body = crate::body::read_body(body, headers, content_type).await?;
     if body.is_null() || !body.is_object() || body.is_array() {
         return Err(ApiError::bad_request("请求体格式错误"));
@@ -140,16 +173,26 @@ async fn put_username_inner(state: &Arc<AppState>, headers: &HeaderMap, body: ax
         return Err(ApiError::bad_request("用户名已存在"));
     }
 
-    state.db.update_user_set(
-        &user.id,
-        Some(&username),
-        None,
-        None,
-        None,
-        None,
-        Some(user.token_version.max(1) + 1),
-        None,
-    )?;
+    state
+        .db
+        .update_user_set(
+            &user.id,
+            Some(&username),
+            None,
+            None,
+            None,
+            None,
+            Some(user.token_version.max(1) + 1),
+            None,
+        )
+        .map_err(|e| {
+            if let rusqlite::Error::SqliteFailure(err, _) = &e {
+                if err.code == rusqlite::ErrorCode::ConstraintViolation {
+                    return ApiError::bad_request("用户名已存在");
+                }
+            }
+            ApiError::from(e)
+        })?;
 
     // 冗余字段级联（失败吞错）
     state.db.execute_media(
@@ -162,7 +205,8 @@ async fn put_username_inner(state: &Arc<AppState>, headers: &HeaderMap, body: ax
         .db
         .find_user_by_id(&user.id)
         .ok_or_else(|| ApiError::internal("修改用户名失败"))?;
-    let token = crate::auth::generate_token(state, &updated).map_err(|_| ApiError::internal("修改用户名失败"))?;
+    let token = crate::auth::generate_token(state, &updated)
+        .map_err(|_| ApiError::internal("修改用户名失败"))?;
 
     Ok(json!({
         "success": true,

@@ -57,7 +57,14 @@ fn sniff_bmp_manual(buffer: &[u8]) -> bool {
         return false;
     }
     let le16 = |off: usize| u16::from_le_bytes([buffer[off], buffer[off + 1]]);
-    let le32 = |off: usize| u32::from_le_bytes([buffer[off], buffer[off + 1], buffer[off + 2], buffer[off + 3]]);
+    let le32 = |off: usize| {
+        u32::from_le_bytes([
+            buffer[off],
+            buffer[off + 1],
+            buffer[off + 2],
+            buffer[off + 3],
+        ])
+    };
     let file_size = le32(2);
     let offset = le32(10);
     let header_size = le32(14);
@@ -78,11 +85,24 @@ fn sniff_bmp_manual(buffer: &[u8]) -> bool {
     if !(bpp == 24 || bpp == 32) || compression != 0 {
         return false;
     }
-    let row_bytes = ((width as u64 * (bpp as u64 / 8)) + 3) / 4 * 4;
-    if offset as u64 + row_bytes * height.unsigned_abs() as u64 <= buffer.len() as u64 {
-        return true;
+    let abs_h = height.unsigned_abs() as u64;
+    if (width as u64).saturating_mul(abs_h) > MAX_INPUT_PIXELS {
+        return false;
     }
-    false
+    let Some(row_bytes) = (width as u64)
+        .checked_mul((bpp / 8) as u64)
+        .and_then(|b| b.checked_add(3))
+        .map(|b| (b / 4) * 4)
+    else {
+        return false;
+    };
+    let Some(pixel_bytes) = row_bytes.checked_mul(abs_h) else {
+        return false;
+    };
+    let Some(total) = (offset as u64).checked_add(pixel_bytes) else {
+        return false;
+    };
+    total <= buffer.len() as u64
 }
 
 fn sniff_avif(buffer: &[u8]) -> bool {
@@ -93,8 +113,11 @@ fn sniff_avif(buffer: &[u8]) -> bool {
     if brand != b"avif" && brand != b"avis" {
         return false;
     }
-    // 解析性代理：ispe（图像空间范围）box 必须存在
-    find_ispe(buffer).is_some()
+    // 解析性代理：ispe（图像空间范围）box 必须存在且总像素未超上限
+    match find_ispe(buffer) {
+        Some((w, h)) => (w as u64).saturating_mul(h as u64) <= MAX_INPUT_PIXELS,
+        None => false,
+    }
 }
 
 /// AVIF/HEIF 容器里找 ispe box 的宽高。
@@ -108,8 +131,18 @@ fn find_ispe(buffer: &[u8]) -> Option<(u32, u32)> {
     while let Some(pos) = find(buffer, needle, i) {
         // ispe box：size(4) + 'ispe'(4) + version/flags(4) + width(4) + height(4)
         if pos >= 8 && pos + 16 <= buffer.len() {
-            let w = u32::from_be_bytes([buffer[pos + 8], buffer[pos + 9], buffer[pos + 10], buffer[pos + 11]]);
-            let h = u32::from_be_bytes([buffer[pos + 12], buffer[pos + 13], buffer[pos + 14], buffer[pos + 15]]);
+            let w = u32::from_be_bytes([
+                buffer[pos + 8],
+                buffer[pos + 9],
+                buffer[pos + 10],
+                buffer[pos + 11],
+            ]);
+            let h = u32::from_be_bytes([
+                buffer[pos + 12],
+                buffer[pos + 13],
+                buffer[pos + 14],
+                buffer[pos + 15],
+            ]);
             if w > 0 && h > 0 {
                 return Some((w, h));
             }
@@ -165,14 +198,15 @@ pub fn is_tiff_magic(buffer: &[u8]) -> bool {
             || (buffer[0] == 0x4d && buffer[1] == 0x4d && buffer[2] == 0 && buffer[3] == 0x2a))
 }
 
-/// TIFF IFD0 宽高解析（tag 0x0100/0x0101）。
+/// TIFF IFD0 宽高解析（tag 0x0100/0x0101，溢出安全）。
 pub fn tiff_ifd_dimensions(buffer: &[u8]) -> Option<(u32, u32)> {
     if buffer.len() < 8 {
         return None;
     }
     let little = buffer[0] == 0x49;
     let read_u16 = |off: usize| -> Option<u16> {
-        if off + 2 > buffer.len() {
+        let end = off.checked_add(2)?;
+        if end > buffer.len() {
             return None;
         }
         Some(if little {
@@ -182,13 +216,24 @@ pub fn tiff_ifd_dimensions(buffer: &[u8]) -> Option<(u32, u32)> {
         })
     };
     let read_u32 = |off: usize| -> Option<u32> {
-        if off + 4 > buffer.len() {
+        let end = off.checked_add(4)?;
+        if end > buffer.len() {
             return None;
         }
         Some(if little {
-            u32::from_le_bytes([buffer[off], buffer[off + 1], buffer[off + 2], buffer[off + 3]])
+            u32::from_le_bytes([
+                buffer[off],
+                buffer[off + 1],
+                buffer[off + 2],
+                buffer[off + 3],
+            ])
         } else {
-            u32::from_be_bytes([buffer[off], buffer[off + 1], buffer[off + 2], buffer[off + 3]])
+            u32::from_be_bytes([
+                buffer[off],
+                buffer[off + 1],
+                buffer[off + 2],
+                buffer[off + 3],
+            ])
         })
     };
     let ifd_offset = read_u32(4)? as usize;
@@ -196,14 +241,14 @@ pub fn tiff_ifd_dimensions(buffer: &[u8]) -> Option<(u32, u32)> {
     let mut width = None;
     let mut height = None;
     for i in 0..count {
-        let entry = ifd_offset + 2 + i * 12;
+        let entry = ifd_offset.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
         let tag = read_u16(entry)?;
-        let typ = read_u16(entry + 2)?;
-        let cnt = read_u32(entry + 4)? as u64;
+        let typ = read_u16(entry.checked_add(2)?)?;
+        let cnt = read_u32(entry.checked_add(4)?)? as u64;
         // SHORT(3)=2字节 LONG(4)=4字节
         let value = match typ {
-            3 if cnt == 1 => read_u16(entry + 8).map(|v| v as u32),
-            4 if cnt == 1 => read_u32(entry + 8),
+            3 if cnt == 1 => read_u16(entry.checked_add(8)?).map(|v| v as u32),
+            4 if cnt == 1 => read_u32(entry.checked_add(8)?),
             _ => None,
         };
         match tag {
@@ -224,14 +269,20 @@ fn sniff_svg(buffer: &[u8]) -> bool {
     use regex::Regex;
     static RE_HTML: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)<!doctype\s+html").unwrap());
     static RE_HTML_TAG: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)<html[\s>]").unwrap());
-    static RE_XMLDECL: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)^\s*(<\?xml[\s\S]*?\?>\s*)?").unwrap());
-    static RE_COMMENT: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)^(<!--[\s\S]*?-->\s*)*").unwrap());
-    static RE_DOCTYPE_SVG: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)^(<!doctype\s+svg[^>]*>\s*)?").unwrap());
+    static RE_XMLDECL: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?is)^\s*(<\?xml[\s\S]*?\?>\s*)?").unwrap());
+    static RE_COMMENT: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?s)^(<!--[\s\S]*?-->\s*)*").unwrap());
+    static RE_DOCTYPE_SVG: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?is)^(<!doctype\s+svg[^>]*>\s*)?").unwrap());
     static RE_SVG_ROOT: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^<svg(?:\s|>|/)").unwrap());
 
     let head_len = buffer.len().min(1024);
     let head_with_bom = String::from_utf8_lossy(&buffer[..head_len]).to_string();
-    let head = head_with_bom.strip_prefix('\u{feff}').unwrap_or(&head_with_bom).to_string();
+    let head = head_with_bom
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&head_with_bom)
+        .to_string();
 
     if RE_HTML.is_match(&head) || RE_HTML_TAG.is_match(&head) {
         return false;
@@ -260,7 +311,12 @@ fn sniff_video(buffer: &[u8]) -> Option<String> {
         return None;
     }
     // Matroska/WebM：EBML magic 1A 45 DF A3
-    if buffer.len() > 4 && buffer[0] == 0x1a && buffer[1] == 0x45 && buffer[2] == 0xdf && buffer[3] == 0xa3 {
+    if buffer.len() > 4
+        && buffer[0] == 0x1a
+        && buffer[1] == 0x45
+        && buffer[2] == 0xdf
+        && buffer[3] == 0xa3
+    {
         return Some("webm".to_string());
     }
     None
@@ -286,8 +342,25 @@ pub fn image_metadata(buffer: &[u8]) -> (u32, u32, String) {
         return (w.unsigned_abs(), h.unsigned_abs(), "bmp".to_string());
     }
     // ICO：宽高字节（0 表示 256）
-    if buffer.len() >= 8 && buffer[0] == 0 && buffer[1] == 0 && (buffer[2] == 1 || buffer[2] == 2) && buffer[3] == 0 {
-        return (if buffer[6] == 0 { 256 } else { buffer[6] as u32 }, if buffer[7] == 0 { 256 } else { buffer[7] as u32 }, "ico".to_string());
+    if buffer.len() >= 8
+        && buffer[0] == 0
+        && buffer[1] == 0
+        && (buffer[2] == 1 || buffer[2] == 2)
+        && buffer[3] == 0
+    {
+        return (
+            if buffer[6] == 0 {
+                256
+            } else {
+                buffer[6] as u32
+            },
+            if buffer[7] == 0 {
+                256
+            } else {
+                buffer[7] as u32
+            },
+            "ico".to_string(),
+        );
     }
     // SVG：解析 width/height/viewBox 属性（sharp 会给 SVG 尺寸）
     if let Some((w, h)) = svg_dimensions(buffer) {
@@ -324,7 +397,11 @@ fn svg_dimensions(buffer: &[u8]) -> Option<(u32, u32)> {
         if let Some(i) = tag.find(&pat) {
             let rest = &tag[i + pat.len()..];
             if let Some(j) = rest.find('"') {
-                return rest[..j].trim_end_matches("px").trim_end_matches("pt").parse().ok();
+                return rest[..j]
+                    .trim_end_matches("px")
+                    .trim_end_matches("pt")
+                    .parse()
+                    .ok();
             }
         }
         None
@@ -337,7 +414,10 @@ fn svg_dimensions(buffer: &[u8]) -> Option<(u32, u32)> {
     if let Some(i) = tag.find("viewBox=\"") {
         let rest = &tag[i + 9..];
         if let Some(j) = rest.find('"') {
-            let nums: Vec<f64> = rest[..j].split_whitespace().filter_map(|s| s.parse().ok()).collect();
+            let nums: Vec<f64> = rest[..j]
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
             if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
                 return Some((nums[2] as u32, nums[3] as u32));
             }
@@ -376,7 +456,8 @@ mod tests {
 
     #[test]
     fn test_sniff_svg_strict() {
-        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"48\" height=\"48\"><rect/></svg>";
+        let svg =
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"48\" height=\"48\"><rect/></svg>";
         assert_eq!(sniff_media_format(svg, "image").unwrap(), "svg");
         let (w, h, _) = image_metadata(svg);
         assert_eq!((w, h), (48, 48));

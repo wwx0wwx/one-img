@@ -35,7 +35,10 @@ pub fn default_notification_config() -> Value {
 /// 读取通知配置（敏感字段解密 + 默认值深合并）。
 /// Err = 读取/解密失败（调用方映射为对应 500 文案）。
 pub fn get_notification_config(state: &AppState) -> Result<Value, String> {
-    let stored = state.db.get_setting("notificationConfig");
+    let stored = state
+        .db
+        .try_get_setting("notificationConfig")
+        .map_err(|e| format!("读取通知配置失败: {}", e))?;
     let Some(config_value) = stored else {
         return Ok(default_notification_config());
     };
@@ -58,7 +61,11 @@ pub fn get_notification_config(state: &AppState) -> Result<Value, String> {
         let send_key = decrypt_field(&serverchan.get("sendKey").cloned().unwrap_or(json!("")))?;
         serverchan["sendKey"] = json!(send_key);
     }
-    if let Some(encrypted) = decrypted.get("webhook").and_then(|w| w.get("encrypted")).cloned() {
+    if let Some(encrypted) = decrypted
+        .get("webhook")
+        .and_then(|w| w.get("encrypted"))
+        .cloned()
+    {
         let plain = secretbox::decrypt_secret(state, encrypted.as_str().unwrap_or(""))
             .map_err(|_| "无法读取已有通知配置，请核对外置密钥".to_string())?;
         let parsed: Value = serde_json::from_str(&plain)
@@ -84,7 +91,10 @@ pub fn get_notification_config(state: &AppState) -> Result<Value, String> {
     }
     for section in ["types", "webhook", "telegram", "email", "serverchan"] {
         let mut sec = default.get(section).cloned().unwrap_or(json!({}));
-        if let (Some(dst), Some(src)) = (sec.as_object_mut(), stored_value.get(section).and_then(|s| s.as_object())) {
+        if let (Some(dst), Some(src)) = (
+            sec.as_object_mut(),
+            stored_value.get(section).and_then(|s| s.as_object()),
+        ) {
             for (k, v) in src {
                 dst.insert(k.clone(), v.clone());
             }
@@ -117,8 +127,9 @@ pub fn save_notification_config(state: &AppState, config: &Value) -> Result<(), 
         let url = webhook.get("url").cloned().unwrap_or(json!(""));
         let headers = webhook.get("headers").cloned().unwrap_or(json!({}));
         let blob = json!({ "url": url, "headers": headers });
-        let enc = secretbox::encrypt_secret(state, &serde_json::to_string(&blob).unwrap_or_default())
-            .map_err(|e| e.message)?;
+        let enc =
+            secretbox::encrypt_secret(state, &serde_json::to_string(&blob).unwrap_or_default())
+                .map_err(|e| e.message)?;
         if let Some(obj) = webhook.as_object_mut() {
             obj.remove("url");
             obj.remove("headers");
@@ -135,23 +146,39 @@ pub fn save_notification_config(state: &AppState, config: &Value) -> Result<(), 
 /// 其余敏感字段 maskSecret）。
 pub fn get_notification_config_masked(state: &AppState) -> Result<Value, String> {
     let mut config = get_notification_config(state)?;
-    let webhook_url = config["webhook"].get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let webhook_url = config["webhook"]
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     config["webhook"]["url"] = json!(if webhook_url.is_empty() { "" } else { "****" });
     let masked_headers: Value = config["webhook"]
         .get("headers")
         .and_then(|h| h.as_object())
-        .map(|obj| obj.iter().map(|(k, _)| (k.clone(), json!("****"))).collect::<serde_json::Map<String, Value>>())
+        .map(|obj| {
+            obj.iter()
+                .map(|(k, _)| (k.clone(), json!("****")))
+                .collect::<serde_json::Map<String, Value>>()
+        })
         .unwrap_or_default()
         .into();
     config["webhook"]["headers"] = masked_headers;
     config["telegram"]["token"] = json!(secretbox::mask_secret(
-        config["telegram"].get("token").and_then(|v| v.as_str()).unwrap_or("")
+        config["telegram"]
+            .get("token")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
     ));
     config["email"]["pass"] = json!(secretbox::mask_secret(
-        config["email"].get("pass").and_then(|v| v.as_str()).unwrap_or("")
+        config["email"]
+            .get("pass")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
     ));
     config["serverchan"]["sendKey"] = json!(secretbox::mask_secret(
-        config["serverchan"].get("sendKey").and_then(|v| v.as_str()).unwrap_or("")
+        config["serverchan"]
+            .get("sendKey")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
     ));
     Ok(config)
 }
@@ -232,17 +259,29 @@ pub fn send_notification(state: &Arc<AppState>, typ: &str, payload: Value) {
     if !config["enabled"].as_bool().unwrap_or(false) {
         return;
     }
-    if !config["types"].get(typ).and_then(|v| v.as_bool()).unwrap_or(false) {
+    if !config["types"]
+        .get(typ)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         return;
     }
-    let method = config.get("method").and_then(|m| m.as_str()).unwrap_or("telegram").to_string();
+    let method = config
+        .get("method")
+        .and_then(|m| m.as_str())
+        .unwrap_or("telegram")
+        .to_string();
     let mut full = payload;
     full["type"] = json!(typ);
     full["timestamp"] = json!(crate::utils::iso_now());
     let st = state.clone();
     tokio::spawn(async move {
         let result = crate::channels::dispatch(&st, &config, &method, &full).await;
-        if !result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if !result
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
             if let Some(err) = result.get("error").and_then(|v| v.as_str()) {
                 crate::log_error!("[Notification] 发送通知失败: {}", err);
             }
@@ -338,7 +377,7 @@ pub fn send_nsfw_notification(
 mod tests {
     use super::*;
 
-    fn test_state() -> Arc<AppState> {
+    fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::db::Db::open(dir.path());
         let mut config = crate::config::Config::from_env();
@@ -346,12 +385,12 @@ mod tests {
         config.jwt_secret = Some("test-secret".into());
         config.oneimg_secret_key = Some("oneimg-test-key".into());
         config.trust_proxy = false;
-        Arc::new(AppState::new(config, db))
+        (dir, Arc::new(AppState::new(config, db)))
     }
 
     #[test]
     fn test_notification_config_roundtrip_and_mask() {
-        let state = test_state();
+        let (_dir, state) = test_state();
         // 默认配置
         let cfg = get_notification_config(&state).unwrap();
         assert_eq!(cfg["method"], "telegram");
@@ -371,12 +410,27 @@ mod tests {
 
         // 落库内容不含明文
         let raw = state.db.get_setting("notificationConfig").unwrap();
-        assert!(raw["webhook"].get("encrypted").is_some(), "webhook url+headers 加密");
+        assert!(
+            raw["webhook"].get("encrypted").is_some(),
+            "webhook url+headers 加密"
+        );
         assert!(raw["webhook"].get("url").is_none(), "明文 url 不落库");
-        assert!(raw["webhook"].get("headers").is_none(), "明文 headers 不落库");
-        assert!(raw["telegram"]["token"].as_str().unwrap().starts_with("enc:v1:"));
-        assert!(raw["email"]["pass"].as_str().unwrap().starts_with("enc:v1:"));
-        assert!(raw["serverchan"]["sendKey"].as_str().unwrap().starts_with("enc:v1:"));
+        assert!(
+            raw["webhook"].get("headers").is_none(),
+            "明文 headers 不落库"
+        );
+        assert!(raw["telegram"]["token"]
+            .as_str()
+            .unwrap()
+            .starts_with("enc:v1:"));
+        assert!(raw["email"]["pass"]
+            .as_str()
+            .unwrap()
+            .starts_with("enc:v1:"));
+        assert!(raw["serverchan"]["sendKey"]
+            .as_str()
+            .unwrap()
+            .starts_with("enc:v1:"));
         let raw_text = serde_json::to_string(&raw).unwrap();
         assert!(!raw_text.contains("tok-123456"));
         assert!(!raw_text.contains("123456:ABC-DEF"));
@@ -386,7 +440,10 @@ mod tests {
         // 读取：解密还原
         let cfg = get_notification_config(&state).unwrap();
         assert_eq!(cfg["webhook"]["url"], "http://127.0.0.1:19999/hook");
-        assert_eq!(cfg["webhook"]["headers"]["Authorization"], "Bearer tok-123456");
+        assert_eq!(
+            cfg["webhook"]["headers"]["Authorization"],
+            "Bearer tok-123456"
+        );
         assert_eq!(cfg["telegram"]["token"], "123456:ABC-DEF");
         assert_eq!(cfg["email"]["pass"], "mail-pass-99");
         assert_eq!(cfg["serverchan"]["sendKey"], "SCT1234XYZ");
@@ -433,7 +490,10 @@ mod tests {
         let out = resolve_webhook(Some(&input), &stored).unwrap();
         assert_eq!(out["url"], "https://old.example.com/hook");
         assert_eq!(out["headers"]["Authorization"], "Bearer real-token");
-        assert!(out["headers"].get("X-Extra").is_none(), "input headers 覆盖整组");
+        assert!(
+            out["headers"].get("X-Extra").is_none(),
+            "input headers 覆盖整组"
+        );
 
         // 换 URL 未带 headers 且库中 headers 非空 → 400
         let input = json!({ "url": "https://new.example.com/hook" });

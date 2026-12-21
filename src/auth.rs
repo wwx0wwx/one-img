@@ -32,7 +32,8 @@ impl AuthUser {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Claims {
-    userId: String,
+    #[serde(rename = "userId")]
+    user_id: String,
     username: String,
     role: String,
     tv: i64,
@@ -40,7 +41,7 @@ struct Claims {
     iat: i64,
 }
 
-/// getJwtSecret：JWT_SECRET env → settings jwtSecret → 随机生成并持久化。
+/// getJwtSecret：JWT_SECRET env → settings jwtSecret → 随机生成并持久化（容忍并发首次写入竞争）。
 pub fn get_jwt_secret(state: &AppState) -> Result<String, ApiError> {
     if let Some(secret) = &state.config.jwt_secret {
         return Ok(secret.clone());
@@ -53,10 +54,20 @@ pub fn get_jwt_secret(state: &AppState) -> Result<String, ApiError> {
         }
     }
     let secret = random_hex_64();
-    state
+    if state
         .db
         .insert_setting("jwtSecret", &serde_json::json!(secret))
-        .map_err(|_| ApiError::internal("初始化 JWT 密钥失败"))?;
+        .is_err()
+    {
+        if let Some(value) = state.db.get_setting("jwtSecret") {
+            if let Some(s) = value.as_str() {
+                if !s.is_empty() {
+                    return Ok(s.to_string());
+                }
+            }
+        }
+        return Err(ApiError::internal("初始化 JWT 密钥失败"));
+    }
     Ok(secret)
 }
 
@@ -64,15 +75,19 @@ pub fn get_jwt_secret(state: &AppState) -> Result<String, ApiError> {
 pub fn generate_token(state: &AppState, user: &User) -> Result<String, ApiError> {
     let secret = get_jwt_secret(state)?;
     let claims = Claims {
-        userId: user.id.clone(),
+        user_id: user.id.clone(),
         username: user.username.clone(),
         role: crate::models::normalize_user_role(&user.role),
         tv: user.token_version.max(1),
         exp: (Utc::now() + Duration::days(7)).timestamp(),
         iat: Utc::now().timestamp(),
     };
-    encode(&Header::default(), &claims, &EncodingKey::from_secret(secret.as_bytes()))
-        .map_err(|_| ApiError::internal("生成 Token 失败"))
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|_| ApiError::internal("生成 Token 失败"))
 }
 
 /// verifyToken：坏签名 / 缺 userId / 用户缺失或禁用 / tv 不匹配 → None。
@@ -81,8 +96,13 @@ pub fn verify_token(state: &AppState, token: &str) -> Option<AuthUser> {
     let mut validation = Validation::new(jsonwebtoken::Algorithm::HS256);
     validation.leeway = 0;
     validation.validate_exp = true;
-    let data = decode::<Claims>(token, &DecodingKey::from_secret(secret.as_bytes()), &validation).ok()?;
-    let user = state.db.find_user_by_id_active(&data.claims.userId)?;
+    let data = decode::<Claims>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &validation,
+    )
+    .ok()?;
+    let user = state.db.find_user_by_id_active(&data.claims.user_id)?;
     // tokenVersion 不匹配 = 已改密/改名/重置
     if data.claims.tv.max(1) != user.token_version.max(1) {
         return None;
@@ -117,8 +137,13 @@ pub fn get_auth_user(state: &AppState, headers: &HeaderMap) -> Option<AuthUser> 
 }
 
 /// requireAuthUser：401 未登录；requirePasswordChange 门禁（放行 4 路由）。
-pub fn require_auth_user(state: &AppState, headers: &HeaderMap, path: &str) -> Result<AuthUser, ApiError> {
-    let user = get_auth_user(state, headers).ok_or_else(|| ApiError::unauthorized("未登录或登录已失效"))?;
+pub fn require_auth_user(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+) -> Result<AuthUser, ApiError> {
+    let user = get_auth_user(state, headers)
+        .ok_or_else(|| ApiError::unauthorized("未登录或登录已失效"))?;
     const PASSWORD_CHANGE_ALLOWLIST: [&str; 4] = [
         "/api/admin/password",
         "/api/auth/verify",
@@ -132,7 +157,11 @@ pub fn require_auth_user(state: &AppState, headers: &HeaderMap, path: &str) -> R
 }
 
 /// requireAdmin。
-pub fn require_admin(state: &AppState, headers: &HeaderMap, path: &str) -> Result<AuthUser, ApiError> {
+pub fn require_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+) -> Result<AuthUser, ApiError> {
     let user = require_auth_user(state, headers, path)?;
     if crate::models::normalize_user_role(&user.role) != "admin" {
         return Err(ApiError::forbidden("需要管理员权限"));
@@ -141,7 +170,11 @@ pub fn require_admin(state: &AppState, headers: &HeaderMap, path: &str) -> Resul
 }
 
 /// 客户端 IP：TRUST_PROXY=1 才读 X-Forwarded-For（h3 getRequestIP 语义：XFF 首段）。
-pub fn client_ip(state: &AppState, headers: &HeaderMap, addr: Option<std::net::SocketAddr>) -> String {
+pub fn client_ip(
+    state: &AppState,
+    headers: &HeaderMap,
+    addr: Option<std::net::SocketAddr>,
+) -> String {
     if state.config.trust_proxy {
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             if let Some(first) = xff.split(',').next() {
@@ -152,8 +185,7 @@ pub fn client_ip(state: &AppState, headers: &HeaderMap, addr: Option<std::net::S
             }
         }
     }
-    addr
-        .map(|a| a.ip().to_string())
+    addr.map(|a| a.ip().to_string())
         .unwrap_or_else(|| "unknown".to_string())
 }
 
@@ -177,19 +209,19 @@ mod tests {
         }
     }
 
-    fn test_state() -> crate::state::AppState {
+    fn test_state() -> (tempfile::TempDir, crate::state::AppState) {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::db::Db::open(dir.path());
         let mut config = crate::config::Config::from_env();
         config.data_root = dir.path().to_path_buf();
         config.jwt_secret = Some("test-secret".into());
         config.trust_proxy = false;
-        crate::state::AppState::new(config, db)
+        (dir, crate::state::AppState::new(config, db))
     }
 
     #[test]
     fn test_jwt_roundtrip_and_revocation() {
-        let state = test_state();
+        let (_dir, state) = test_state();
         let user = test_user(1);
         state.db.insert_user(&user).unwrap();
 
@@ -200,7 +232,10 @@ mod tests {
         assert!(auth.is_admin());
 
         // tv 撤销：改 tokenVersion 后旧 token 失效
-        state.db.update_user_set("u1", None, None, None, None, None, Some(2), None).unwrap();
+        state
+            .db
+            .update_user_set("u1", None, None, None, None, None, Some(2), None)
+            .unwrap();
         assert!(verify_token(&state, &token).is_none());
 
         // 新 token 生效
@@ -209,7 +244,10 @@ mod tests {
         assert!(verify_token(&state, &token2).is_some());
 
         // 禁用后失效
-        state.db.update_user_set("u1", None, None, None, Some("disabled"), None, None, None).unwrap();
+        state
+            .db
+            .update_user_set("u1", None, None, None, Some("disabled"), None, None, None)
+            .unwrap();
         assert!(verify_token(&state, &token2).is_none());
 
         // 坏签名
