@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package and publish (e.g. v0.1.2)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -15,6 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - uses: pnpm/action-setup@v4
         with:
@@ -32,15 +40,16 @@ jobs:
 
       - name: Build static frontend with tag-scoped assets prefix
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          NUXT_APP_BUILD_ASSETS_DIR="/_nuxt/${GITHUB_REF_NAME}/" bash scripts/build-frontend.sh "$version"
+          tag="${{ inputs.tag || github.ref_name }}"
+          version="${tag#v}"
+          NUXT_APP_BUILD_ASSETS_DIR="/_nuxt/v${version}/" bash scripts/build-frontend.sh "$version"
 
       - name: Build release binary
         run: cargo build --release
 
       - name: Package tarball and SHA256SUMS
         run: |
-          tag="${GITHUB_REF_NAME}"
+          tag="${{ inputs.tag || github.ref_name }}"
           stage="oneimg-rs-${tag}-linux-x86_64"
           mkdir -p "$stage/scripts"
           install -m 0755 target/release/oneimg-rs "$stage/oneimg-rs"
@@ -53,6 +62,7 @@ jobs:
       - name: Upload assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
           files: |
             oneimg-rs-*-linux-x86_64.tar.gz
@@ -63,6 +73,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - uses: docker/setup-buildx-action@v3
 
@@ -72,15 +84,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ !contains(github.ref, '-') }}
+      - name: Resolve version and Docker tags
+        id: ver
+        run: |
+          tag="${{ inputs.tag || github.ref_name }}"
+          ver="${tag#v}"
+          minor="${ver%.*}"
+          repo_lc="$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/${repo_lc}:${ver}"
+            echo "ghcr.io/${repo_lc}:${minor}"
+            echo "ghcr.io/${repo_lc}:latest"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
@@ -88,8 +106,7 @@ jobs:
           context: .
           push: true
           build-args: |
-            APP_VERSION=${{ steps.meta.outputs.version }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+            APP_VERSION=${{ steps.ver.outputs.version }}
+          tags: ${{ steps.ver.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

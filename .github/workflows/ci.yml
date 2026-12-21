@@ -119,10 +119,10 @@ jobs:
           else:
               raise SystemExit('container failed to become healthy')
 
-          # Verify SPA shell uses /_nuxt/ci/ and no-store cache headers
+          # Verify SPA shell uses /_nuxt/vci/ and no-store cache headers
           home = s.get('http://127.0.0.1:18888/', timeout=5)
           assert home.status_code == 200
-          assert '/_nuxt/ci/' in home.text, 'missing versioned asset prefix in container HTML'
+          assert '/_nuxt/vci/' in home.text, 'missing versioned asset prefix in container HTML'
           assert 'no-store' in home.headers.get('cache-control', '')
 
           logs = subprocess.check_output(['docker', 'logs', 'oneimg-ci'], stderr=subprocess.STDOUT, text=True)

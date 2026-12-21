@@ -10,7 +10,7 @@ RUN corepack enable && corepack prepare pnpm@9.15.9 --activate
 COPY web/package.json web/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY web ./
-RUN NUXT_APP_BUILD_ASSETS_DIR="/_nuxt/v${APP_VERSION}/" pnpm generate
+RUN ver="${APP_VERSION#v}"; NUXT_APP_BUILD_ASSETS_DIR="/_nuxt/v${ver}/" pnpm generate
 
 # 阶段 2：编译 Rust 服务（rusqlite bundled，免系统 SQLite 依赖）
 FROM rust:1-bookworm AS rust-builder
