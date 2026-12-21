@@ -45,6 +45,7 @@ scrypt = { version = "0.11", default-features = false, features = ["std"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 
 # 邮件通知（SMTP）
+libc = "0.2"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "rustls", "ring", "webpki-roots", "hostname"] }
 
 # HTML 消毒（公告）

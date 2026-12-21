@@ -204,6 +204,20 @@ impl Db {
         let _ = self.ip_blacklist.lock().unwrap().execute("VACUUM", []);
     }
 
+    /// SIGTERM 路径：WAL 回写主库文件（TRUNCATE），保证停机后 *.db 可独立备份。
+    pub fn checkpoint_all(&self) {
+        for conn in [
+            &self.users,
+            &self.media,
+            &self.apikeys,
+            &self.settings,
+            &self.moderation_tasks,
+            &self.ip_blacklist,
+        ] {
+            let _ = conn.lock().unwrap().execute("PRAGMA wal_checkpoint(TRUNCATE)", []);
+        }
+    }
+
     // ============ settings KV ============
 
     pub fn get_setting(&self, key: &str) -> Option<Value> {

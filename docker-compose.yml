@@ -1,0 +1,35 @@
+services:
+  oneimg:
+    build: .
+    image: oneimg-rs:latest
+    container_name: oneimg-rs
+    restart: unless-stopped
+    ports:
+      # 容器内监听端口（PORT）与映射保持一致：8888
+      - "127.0.0.1:8888:8888"
+    # 首次启动前请先创建并授权目录给 UID 1000（容器 oneimg 用户）：
+    # mkdir -p db uploads cache && chown -R 1000:1000 db uploads cache
+    volumes:
+      - ./db:/app/db
+      - ./uploads:/app/uploads
+      - ./cache:/app/cache
+    environment:
+      - NODE_ENV=production
+      - HOST=0.0.0.0
+      - PORT=8888
+      # 建议通过 .env 注入长期随机密钥（勿提交到 git）
+      - JWT_SECRET=${JWT_SECRET:-}
+      - ONEIMG_SECRET_KEY=${ONEIMG_SECRET_KEY:-}
+      # 仅在可信反代覆盖式传入 X-Forwarded-For 时设为 1
+      - TRUST_PROXY=${TRUST_PROXY:-}
+      - NSFWDET_API_KEY=${NSFWDET_API_KEY:-}
+      - NSFW_DETECTOR_API_KEY=${NSFW_DETECTOR_API_KEY:-}
+      - TELEGRAM_API_URL=${TELEGRAM_API_URL:-}
+      # 前端静态产物目录（镜像内已内置，一般无需覆盖）
+      - ONEIMG_FRONTEND_DIR=/app/frontend
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8888/api/settings/public"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

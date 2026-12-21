@@ -7,6 +7,7 @@ mod auth;
 mod body;
 mod bootstrap;
 mod channels;
+mod commands;
 mod config;
 mod db;
 mod error;
@@ -33,6 +34,23 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() {
+    // 管理子命令（离线工具：不启动服务）
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(|s| s.as_str()) {
+        Some("reset-password") => std::process::exit(commands::reset_password(args.get(2).map(|s| s.as_str()))),
+        Some("check-data") => std::process::exit(commands::check_data(&args[2..])),
+        Some("--help") | Some("-h") | Some("help") => {
+            commands::usage();
+            std::process::exit(0);
+        }
+        Some(other) if other != "serve" => {
+            eprintln!("未知命令: {}", other);
+            commands::usage();
+            std::process::exit(2);
+        }
+        _ => {}
+    }
+
     let config = config::Config::from_env();
 
     // 数据目录（db/uploads/cache）
@@ -69,6 +87,20 @@ async fn main() {
             std::process::exit(1);
         });
     log_info!("[Server] oneimg-rs v{} 监听 http://{}", env!("CARGO_PKG_VERSION"), addr);
+
+    // SIGTERM：WAL checkpoint 后干净退出（docker stop / 备份停机路径）
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                sig.recv().await;
+                log_info!("[Server] 收到 SIGTERM，正在检查点数据库...");
+                state.db.checkpoint_all();
+                log_info!("[Server] 已退出");
+                std::process::exit(0);
+            }
+        });
+    }
 
     axum::serve(listener, app)
         .await
