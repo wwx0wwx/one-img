@@ -5,6 +5,7 @@ pub mod apikeys;
 pub mod auth;
 pub mod blacklist;
 pub mod i;
+pub mod images;
 pub mod media;
 pub mod upload;
 pub mod users;
@@ -73,6 +74,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/upload/public", post(upload::upload_public))
         .route("/api/media/config", get(media::get_config).put(media::put_config))
         .route("/api/media/play", post(media::play))
+        .route("/api/media/links", post(media::links))
+        .route("/api/media/{uuid}", get(media::get_media))
+        .route("/api/images", get(images::list))
+        .route("/api/images/batch", axum::routing::delete(images::batch_delete))
+        .route("/api/images/nsfw", get(images::nsfw_list))
+        .route("/api/images/nsfw-clear", post(images::nsfw_clear))
+        .route("/api/images/{id}", axum::routing::delete(images::delete_media))
+        .route("/api/images/{id}/unmark-nsfw", put(images::unmark_nsfw))
+        .route("/api/images/preview/{*path}", get(images::preview).head(images::preview))
         .route("/i/{*path}", get(i::serve_media).head(i::serve_media))
         .fallback(fallback)
         .with_state(state)

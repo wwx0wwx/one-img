@@ -43,7 +43,7 @@ pub fn normalize_user_role(role: &str) -> String {
 }
 
 /// media 集合（NeDB 集合名 images）文档。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Media {
     pub id: String,
     pub uuid: String,
