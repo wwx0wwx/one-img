@@ -669,7 +669,19 @@ impl Db {
     pub fn update_apikey_set(&self, id: &str, name: Option<&str>, key: Option<&str>,
         key_prefix: Option<&str>, enabled: Option<bool>, owner_user_id: Option<Option<&str>>,
         owner_username: Option<Option<&str>>) -> rusqlite::Result<()> {
+        use rusqlite::types::Value as SqlValue;
         let now = iso_now();
+        // Some(None) 解绑 → SQL NULL；None → 保持不变（CASE 守卫为 0）
+        let owner_val = match owner_user_id {
+            None => SqlValue::Integer(0), // 守卫位不触发，占位
+            Some(None) => SqlValue::Null,
+            Some(Some(s)) => SqlValue::Text(s.to_string()),
+        };
+        let owner_name_val = match owner_username {
+            None => SqlValue::Integer(0),
+            Some(None) => SqlValue::Null,
+            Some(Some(s)) => SqlValue::Text(s.to_string()),
+        };
         let conn = self.apikeys.lock().unwrap();
         conn.execute(
             "UPDATE apikeys SET
@@ -687,8 +699,8 @@ impl Db {
                 key.is_some() as i64, key.unwrap_or(""),
                 key_prefix.is_some() as i64, key_prefix.unwrap_or(""),
                 enabled.is_some() as i64, enabled.unwrap_or(false) as i64,
-                owner_user_id.is_some() as i64, owner_user_id.unwrap().unwrap_or(""),
-                owner_username.is_some() as i64, owner_username.unwrap().unwrap_or(""),
+                owner_user_id.is_some() as i64, owner_val,
+                owner_username.is_some() as i64, owner_name_val,
             ],
         )?;
         Ok(())

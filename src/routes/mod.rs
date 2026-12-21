@@ -1,7 +1,10 @@
 //! axum 路由表与通用装配。
 
 pub mod admin;
+pub mod apikeys;
 pub mod auth;
+pub mod blacklist;
+pub mod users;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
@@ -57,6 +60,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/verify", get(auth::verify))
         .route("/api/admin/password", put(admin::put_password))
         .route("/api/admin/username", put(admin::put_username))
+        .route("/api/users", get(users::list).post(users::create))
+        .route("/api/users/{id}", put(users::update))
+        .route("/api/apikeys", get(apikeys::list).post(apikeys::create))
+        .route("/api/apikeys/{id}", put(apikeys::update).delete(apikeys::delete))
+        .route("/api/blacklist", get(blacklist::list).post(blacklist::create))
+        .route("/api/blacklist/{id}", axum::routing::delete(blacklist::delete))
         .fallback(fallback)
         .with_state(state)
 }
