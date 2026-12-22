@@ -114,12 +114,20 @@ fn run_daily_maintenance(state: &Arc<AppState>) -> Result<(), String> {
         crate::log_info!("[Scheduler] 已清理 {} 条过期审核任务记录", removed_tasks);
     }
 
-    // cache/ 孤儿预览与过期临时文件
+    // cache/ 孤儿预览与过期临时文件 + uploads/ 超 1 小时残留暂存文件
     let removed_cache = cleanup_orphan_preview_cache(state);
     if removed_cache > 0 {
         crate::log_info!(
             "[Scheduler] 已清理 {} 个孤儿或过期预览缓存文件",
             removed_cache
+        );
+    }
+    let removed_staging =
+        crate::imageproc::cleanup_upload_staging(&state.config.uploads_dir(), 60 * 60 * 1000);
+    if removed_staging > 0 {
+        crate::log_info!(
+            "[Scheduler] 已清理 {} 个过期未发布上传暂存文件",
+            removed_staging
         );
     }
 

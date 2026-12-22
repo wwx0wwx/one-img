@@ -1,17 +1,18 @@
-# oneimg-rs `v0.1.2` 验收与压测报告
+# oneimg-rs `v0.1.3` 验收与压测报告
 
-对 [wwx0wwx/oneimg-new](https://github.com/wwx0wwx/oneimg-new) v2.4.0 的 Rust 1:1 协议对等实现，并在 `v0.1.1` / `v0.1.2` 完成了数据完整性修复、并发与安全加固、前端源码并入（[`web/`](web/)）、CI/Docker 自动化以及模拟长期浸泡与故障注入验收。
+对 [wwx0wwx/oneimg-new](https://github.com/wwx0wwx/oneimg-new) v2.4.0 的 Rust 1:1 协议对等实现，并在 `v0.1.1` / `v0.1.2` / `v0.1.3` 完成了数据完整性修复、EXIF 全方向归一、入库 SHA-256 静默损坏校验、原子上传暂存、发布包开箱路径自发现、原子 `snapshot-db`、前端源码并入（[`web/`](web/)）、CI/Docker 自动化以及模拟长期浸泡与故障注入验收。
 
 ## 一、自动化测试矩阵（全部通过）
 
 | 套件 | 结果 | 覆盖重点 |
 |---|---|---|
 | `cargo fmt --all -- --check` & `cargo clippy --all-targets -- -D warnings` | **0 错误 / 0 警告** | 代码格式与全部 Clippy 静态检查通过 |
-| `cargo test --release -- --test-threads=1` | **71/71 通过** | 15 格式魔数与解压缩炸弹预检、多帧/多页检测、JPEG/WebP 质量、multipart 大小写与 RFC 5987、netGuard CIDR、secretbox 加解密与 Unicode 掩码、RAII 上传/预览槽位回收、锁库 500 透传、WAL `snapshot-db`/`checkpoint_all`、覆盖部分索引执行计划、强制改密拦截、调度器每日维护、SPA nonce 与路径安全 |
+| `cargo test --release -- --test-threads=1` | **74/74 通过** | 15 格式魔数与解压缩炸弹预检、多帧/多页检测、1–8 全 EXIF 方向像素与尺寸归一、JPEG/WebP 质量、multipart 大小写与 RFC 5987、原子上传暂存与清理、netGuard CIDR、secretbox 加解密与 Unicode 掩码、RAII 上传/预览槽位回收、锁库 500 透传、WAL 原子 `snapshot-db`/`checkpoint_all`、全字段 `check-data` 与入库 SHA-256 位翻转检测、`backfill-sha256`、覆盖部分索引执行计划、强制改密拦截、调度器每日维护、SPA nonce 与路径安全 |
 | `python3 tests/storage_regression.py` | **13/13 通过** | 文件名大小写保留、回收站容量统计、3 帧 WebP / 3 页 TIFF 保留、JPEG/WebP 质量生效、设置锁库返 500、正常备份恢复、强杀后 WAL 黑名单保留、损库（`corrupt`）与损坏行（`badrow`）严格检查与备份双拒收 |
+| `python3 tests/recovery_regression.py` | **8/8 通过** | EXIF=6 竖图在 `none`/`webp`/`png` 三种压缩策略下正确保持 320×480、正常备份恢复、`poster` 列改 BLOB 被 `check-data --strict` 与 `backup.sh` 双拒收、`snapshot-db` 失败时零污染已有导出目录 |
 | 原仓库 API 回归（`pnpm test:e2e`，指向 Rust 二进制） | **34/34 通过** | 回收站两段式快照/409、上传策略乐观并发、API Key 掩码与权限、SSRF 全向量、SVG attachment+CSP、公告净化、操作符注入 400、通知加密脱敏、越权矩阵、tokenVersion 撤销、四格式链接 |
 | Playwright 浏览器全流程（`test/browser.mjs` + 3 项前端专项） | **全 PASS（0 页面错误）** | 首登改密、公告、用户/密钥/策略、重试、多选批量、回收站、移动端、删除即失效；私有 2400×744 TIFF 灯箱与 `/view` 原件下载、WebP `.webp` 扩展名下载、上传收尾取消自动刷新 |
-| 前端 `web/` 源码独立构建（`scripts/build-frontend.sh`） | **PASS（0 lint 错误）** | 无外部 `/shared` 软链依赖、无死 Node 后端依赖，纯源码复现生成 `frontend/_nuxt/v0.1.2/` |
+| 前端 `web/` 源码独立构建（`scripts/build-frontend.sh`） | **PASS（0 lint 错误）** | 无外部 `/shared` 软链依赖、无死 Node 后端依赖，纯源码复现生成 `frontend/_nuxt/v0.1.3/` |
 
 ## 二、模拟长期运行、并发混合浸泡与故障注入实测
 

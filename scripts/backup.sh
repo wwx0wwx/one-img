@@ -9,7 +9,9 @@
 set -euo pipefail
 umask 077
 self_dir=$(cd "$(dirname "$0")" && pwd)
-bin=${ONEIMG_BIN:-$self_dir/../target/release/oneimg-rs}
+bin=${ONEIMG_BIN:-}
+[[ -n "$bin" && -x "$bin" ]] || bin="$self_dir/../oneimg-rs"
+[[ -x "$bin" ]] || bin="$self_dir/../target/release/oneimg-rs"
 [[ -x "$bin" ]] || bin=$(command -v oneimg-rs || true)
 [[ -x "$bin" ]] || { echo "找不到 oneimg-rs 可执行文件（可用 ONEIMG_BIN 指定）" >&2; exit 1; }
 
@@ -40,11 +42,11 @@ stage=$(mktemp -d "$root/.building.XXXXXXXX")
 source_sums=$(mktemp "$root/.source-sums.XXXXXXXX")
 trap 'rm -rf -- "$stage" "$source_sums"' EXIT
 
-# 1. 在停写的健康源上独立生成内容清单（含 db/*.db[-wal|-shm] 与 uploads/*）
+# 1. 在停写的健康源上独立生成内容清单（含 db/*.db[-wal|-shm] 与 uploads/*，排除未发布暂存 .tmp.*）
 (
   cd "$source_root"
   find db -maxdepth 1 -type f \( -name '*.db' -o -name '*.db-wal' -o -name '*.db-shm' \) -print0
-  find uploads -type f -print0
+  find uploads -type f ! -name '.tmp.*' -print0
 ) | sort -z | (cd "$source_root" && xargs -0 -r sha256sum) > "$source_sums"
 
 mkdir "$stage/db" "$stage/uploads"
@@ -61,7 +63,7 @@ for previous in "$root"/20??????_??????; do
     args=(--checksum --link-dest="$previous/uploads")
   fi
 done
-rsync -a "${args[@]}" "$source_root/uploads/" "$stage/uploads/"
+rsync -a --exclude='.tmp.*' "${args[@]}" "$source_root/uploads/" "$stage/uploads/"
 
 # 3. 与源站独立 SHA-256 清单逐项比对（确保 db 含 WAL 与 uploads 逐字节来自停写源）
 (
@@ -69,7 +71,7 @@ rsync -a "${args[@]}" "$source_root/uploads/" "$stage/uploads/"
   sha256sum --quiet -c "$source_sums"
 )
 # 确保 stage 没有多出未列入源清单的文件
-stage_files=$(cd "$stage" && { find db -maxdepth 1 -type f \( -name '*.db' -o -name '*.db-wal' -o -name '*.db-shm' \) -print0; find uploads -type f -print0; } | sort -z | tr '\0' '\n')
+stage_files=$(cd "$stage" && { find db -maxdepth 1 -type f \( -name '*.db' -o -name '*.db-wal' -o -name '*.db-shm' \) -print0; find uploads -type f ! -name '.tmp.*' -print0; } | sort -z | tr '\0' '\n')
 source_files=$(sed -E 's/^[0-9a-f]{64}  //' "$source_sums" | sort)
 if [[ "$stage_files" != "$source_files" ]]; then
   echo "备份校验失败：暂存文件集合与源清单不一致" >&2

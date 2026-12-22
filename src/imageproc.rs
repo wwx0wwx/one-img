@@ -13,35 +13,144 @@ const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_DECODE_DIM: u32 = 32_768;
 const MAGICK_TIMEOUT_SECS: u64 = 20;
 
-// ---------- 文件存储（media.js 对等）----------
+// ---------- 文件存储（原子暂存写 + sync_data + O_EXCL 原子发布）----------
 
+/// 暂存上传文件句柄：落盘到同分区 `uploads/.tmp.<filename>.<rand>`，
+/// 在 `publish()` 原子发布前若提前 Drop（例如任务取消、ffprobe 失败或异常中断），
+/// 自动清理暂存文件，避免在 `uploads/` 留下半截损坏的最终文件。
+pub struct StagedUploadFile {
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+    published: bool,
+}
+
+impl StagedUploadFile {
+    pub fn path(&self) -> &Path {
+        &self.tmp_path
+    }
+
+    /// 原子发布到最终路径 `uploads/<filename>`（保持不覆盖已有文件的 O_EXCL 语义）。
+    pub fn publish(mut self) -> Result<PathBuf, ApiError> {
+        let link_res = std::fs::hard_link(&self.tmp_path, &self.final_path);
+        match link_res {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&self.tmp_path);
+                self.published = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(ApiError::internal(format!(
+                    "文件已存在: {}",
+                    self.final_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                )));
+            }
+            Err(_) => {
+                // 极少数不支持硬链接的文件系统回退：检查不存在后 rename
+                if self.final_path.exists() {
+                    return Err(ApiError::internal(format!(
+                        "文件已存在: {}",
+                        self.final_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    )));
+                }
+                std::fs::rename(&self.tmp_path, &self.final_path)
+                    .map_err(|e| ApiError::internal(format!("发布上传文件失败: {}", e)))?;
+                self.published = true;
+            }
+        }
+        if let Some(dir) = self.final_path.parent() {
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(self.final_path.clone())
+    }
+}
+
+impl Drop for StagedUploadFile {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+/// 将完整上传内容写入同分区暂存文件并 `sync_data()`，不提前暴露最终文件名。
+pub fn stage_uploaded_file(
+    buffer: &[u8],
+    filename: &str,
+    uploads_dir: &Path,
+) -> Result<StagedUploadFile, ApiError> {
+    let final_path = uploads_dir.join(filename);
+    if final_path.exists() {
+        return Err(ApiError::internal(format!("文件已存在: {}", filename)));
+    }
+    let tmp_name = format!(".tmp.{}.{}", filename, crate::utils::uuid_v4());
+    let tmp_path = uploads_dir.join(tmp_name);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| ApiError::internal(format!("保存文件失败: {}", e)))?;
+    use std::io::Write;
+    if let Err(e) = f.write_all(buffer).and_then(|_| f.sync_data()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ApiError::internal(format!("保存文件失败: {}", e)));
+    }
+    Ok(StagedUploadFile {
+        tmp_path,
+        final_path,
+        published: false,
+    })
+}
+
+/// 清理 `uploads/` 下残留的 `.tmp.*` 暂存文件；`min_age_ms == 0` 表示启动时全量清理。
+pub fn cleanup_upload_staging(uploads_dir: &Path, min_age_ms: i64) -> usize {
+    let entries = match std::fs::read_dir(uploads_dir) {
+        Ok(it) => it,
+        Err(_) => return 0,
+    };
+    let now_ms = crate::state::js_now() as i64;
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(".tmp.") {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if min_age_ms > 0 {
+            let mtime_ms = std::fs::metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            if now_ms.saturating_sub(mtime_ms) <= min_age_ms {
+                continue;
+            }
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[allow(dead_code)]
 pub fn save_uploaded_file(
     buffer: &[u8],
     filename: &str,
     uploads_dir: &Path,
 ) -> Result<PathBuf, ApiError> {
-    let filepath = uploads_dir.join(filename);
-    // O_EXCL：独占写（对应 writeFile flag 'wx'）
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&filepath)
-    {
-        Ok(mut f) => {
-            use std::io::Write;
-            if let Err(e) = f.write_all(buffer).and_then(|_| f.sync_data()) {
-                // 写入或落盘失败：删除半成品后抛错
-                let _ = std::fs::remove_file(&filepath);
-                return Err(ApiError::internal(format!("保存文件失败: {}", e)));
-            }
-            Ok(filepath)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // EEXIST：抛错（uuid 冲突）
-            Err(ApiError::internal(format!("文件已存在: {}", filename)))
-        }
-        Err(e) => Err(ApiError::internal(format!("保存文件失败: {}", e))),
-    }
+    stage_uploaded_file(buffer, filename, uploads_dir)?.publish()
 }
 
 pub fn delete_media_file(filename: &str, uploads_dir: &Path, cache_dir: &Path) -> bool {
@@ -357,6 +466,185 @@ fn is_multiframe_or_uncertain(buffer: &[u8], format: &str) -> bool {
     }
 }
 
+// ---------- EXIF 方向解析与像素归一（支持 1-8 全部旋转与镜像）----------
+
+/// 从 TIFF 头（II/MM）的 IFD0 读取 EXIF Orientation 标签 (0x0112)，返回 1..=8。
+fn parse_tiff_exif_orientation(tiff: &[u8]) -> Option<u16> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let le = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let b = tiff.get(off..off + 2)?;
+        Some(if le {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let b = tiff.get(off..off + 4)?;
+        Some(if le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    };
+    if read_u16(2)? != 42 {
+        return None;
+    }
+    let ifd0 = read_u32(4)? as usize;
+    let count = read_u16(ifd0)? as usize;
+    let mut pos = ifd0.checked_add(2)?;
+    for _ in 0..count.min(256) {
+        if pos.checked_add(12)? > tiff.len() {
+            break;
+        }
+        let tag = read_u16(pos)?;
+        let field_type = read_u16(pos + 2)?;
+        let value_count = read_u32(pos + 4)?;
+        if tag == 0x0112 && field_type == 3 && value_count >= 1 {
+            let orient = read_u16(pos + 8)?;
+            if (1..=8).contains(&orient) {
+                return Some(orient);
+            }
+            return None;
+        }
+        pos += 12;
+    }
+    None
+}
+
+/// 从 JPEG (APP1 Exif)、TIFF、WebP (EXIF chunk) 或 PNG (eXIf chunk) 解析 EXIF 方向 1..=8。
+pub fn read_exif_orientation(buffer: &[u8]) -> Option<u16> {
+    // JPEG: SOI (FF D8) 后扫描标记直到 SOS (FF DA) / EOI (FF D9)
+    if buffer.len() >= 4 && buffer[0] == 0xFF && buffer[1] == 0xD8 {
+        let mut pos = 2usize;
+        while pos + 4 <= buffer.len() {
+            while pos < buffer.len() && buffer[pos] != 0xFF {
+                pos += 1;
+            }
+            while pos < buffer.len() && buffer[pos] == 0xFF {
+                pos += 1;
+            }
+            if pos >= buffer.len() {
+                break;
+            }
+            let marker = buffer[pos];
+            pos += 1;
+            if marker == 0xDA || marker == 0xD9 {
+                break;
+            }
+            if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                continue;
+            }
+            if pos + 2 > buffer.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([buffer[pos], buffer[pos + 1]]) as usize;
+            if seg_len < 2 || pos + seg_len > buffer.len() {
+                break;
+            }
+            if marker == 0xE1 {
+                let payload = &buffer[pos + 2..pos + seg_len];
+                if payload.starts_with(b"Exif\0\0") {
+                    if let Some(o) = parse_tiff_exif_orientation(&payload[6..]) {
+                        return Some(o);
+                    }
+                }
+            }
+            pos += seg_len;
+        }
+        return None;
+    }
+
+    // Raw TIFF
+    if buffer.len() >= 8 && (&buffer[0..2] == b"II" || &buffer[0..2] == b"MM") {
+        return parse_tiff_exif_orientation(buffer);
+    }
+
+    // WebP RIFF EXIF chunk
+    if buffer.len() >= 12 && &buffer[0..4] == b"RIFF" && &buffer[8..12] == b"WEBP" {
+        let mut pos = 12usize;
+        while let Some(hdr_end) = pos.checked_add(8) {
+            if hdr_end > buffer.len() {
+                break;
+            }
+            let fourcc = &buffer[pos..pos + 4];
+            let sz = u32::from_le_bytes([
+                buffer[pos + 4],
+                buffer[pos + 5],
+                buffer[pos + 6],
+                buffer[pos + 7],
+            ]) as usize;
+            let data_end = match hdr_end.checked_add(sz) {
+                Some(e) if e <= buffer.len() => e,
+                _ => break,
+            };
+            if fourcc == b"EXIF" {
+                let payload = &buffer[hdr_end..data_end];
+                let tiff = payload.strip_prefix(b"Exif\0\0").unwrap_or(payload);
+                if let Some(o) = parse_tiff_exif_orientation(tiff) {
+                    return Some(o);
+                }
+            }
+            let padded = sz.saturating_add(sz & 1);
+            pos = match hdr_end.checked_add(padded) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        return None;
+    }
+
+    // PNG eXIf chunk
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if buffer.len() >= 8 && buffer[..8] == PNG_SIG {
+        let mut pos = 8usize;
+        while let Some(hdr_end) = pos.checked_add(8) {
+            if hdr_end > buffer.len() {
+                break;
+            }
+            let len = u32::from_be_bytes([
+                buffer[pos],
+                buffer[pos + 1],
+                buffer[pos + 2],
+                buffer[pos + 3],
+            ]) as usize;
+            let ctype = &buffer[pos + 4..pos + 8];
+            let next = match pos.checked_add(12).and_then(|p| p.checked_add(len)) {
+                Some(n) if n <= buffer.len() => n,
+                _ => break,
+            };
+            if ctype == b"eXIf" {
+                if let Some(o) = parse_tiff_exif_orientation(&buffer[hdr_end..hdr_end + len]) {
+                    return Some(o);
+                }
+            }
+            pos = next;
+        }
+    }
+    None
+}
+
+/// 按 EXIF 2.32 方向码 (1..=8) 对像素做旋转/镜像归一，归一后方向等价于 1 (TopLeft)。
+pub fn apply_exif_orientation(img: image::DynamicImage, orientation: u16) -> image::DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
 // ---------- 安全解码（前置尺寸与内存上限，防解压炸弹 OOM）----------
 
 fn strict_decode_limits() -> image::Limits {
@@ -384,15 +672,20 @@ fn decode_image(buffer: &[u8]) -> Result<image::DynamicImage, ApiError> {
         .map_err(|_| ApiError::internal("图片解码失败"))?;
     validate_dimensions(w, h)?;
 
-    // 2. 配置像素/内存硬上限后再正式解码
+    // 2. 配置像素/内存硬上限后再正式解码，并按 EXIF 方向归一像素
     let mut reader = image::ImageReader::new(Cursor::new(buffer))
         .with_guessed_format()
         .map_err(|_| ApiError::internal("图片解码失败"))?;
     reader.limits(strict_decode_limits());
-    let img = reader
+    let mut img = reader
         .decode()
         .map_err(|_| ApiError::internal("图片解码失败"))?;
     validate_dimensions(img.width(), img.height())?;
+    if let Some(orient) = read_exif_orientation(buffer) {
+        if orient != 1 {
+            img = apply_exif_orientation(img, orient);
+        }
+    }
     Ok(img)
 }
 
@@ -580,6 +873,7 @@ fn magick_reencode(
 
     let mut args = vec![
         input_spec,
+        "-auto-orient".to_string(),
         "-strip".to_string(),
         "-quality".to_string(),
         q.to_string(),
@@ -703,10 +997,17 @@ pub fn build_tiff_preview(source: &Path) -> Result<Vec<u8>, ApiError> {
         .with_guessed_format()
         .map_err(|_| ApiError::internal("图片读取失败"))?;
     reader.limits(strict_decode_limits());
-    let img = reader
+    let mut img = reader
         .decode()
         .map_err(|_| ApiError::internal("TIFF 解码失败"))?;
     validate_dimensions(img.width(), img.height())?;
+    if let Ok(raw) = std::fs::read(source) {
+        if let Some(orient) = read_exif_orientation(&raw) {
+            if orient != 1 {
+                img = apply_exif_orientation(img, orient);
+            }
+        }
+    }
 
     let resized = if img.width() > 2048 {
         let ratio = 2048.0 / img.width() as f64;
@@ -733,6 +1034,7 @@ pub fn build_tiff_preview_via_magick(source: &Path) -> Result<Vec<u8>, ApiError>
     }
     let args = vec![
         format!("tiff:{}[0]", source.display()),
+        "-auto-orient".to_string(),
         "-resize".to_string(),
         "2048x>".to_string(),
         "png:-".to_string(),
@@ -912,5 +1214,172 @@ mod tests {
         png[29..33].copy_from_slice(&crc.to_be_bytes());
         let err = decode_image(&png).unwrap_err();
         assert_eq!(err.message, "图片尺寸超出限制");
+    }
+
+    #[test]
+    fn test_all_eight_exif_orientations_pixels_and_dims() {
+        // 标准正放 64x40 四象限图：左上红、右上绿、左下蓝、右下黄
+        let mut upright = image::RgbImage::new(64, 40);
+        for (x, y, px) in upright.enumerate_pixels_mut() {
+            *px = match (x < 32, y < 20) {
+                (true, true) => image::Rgb([240, 20, 20]),    // TL = Red
+                (false, true) => image::Rgb([20, 220, 20]),   // TR = Green
+                (true, false) => image::Rgb([20, 40, 240]),   // BL = Blue
+                (false, false) => image::Rgb([240, 230, 20]), // BR = Yellow
+            };
+        }
+        let upright_dyn = image::DynamicImage::ImageRgb8(upright);
+
+        // 对给定 EXIF 方向 o，构造存储态像素（使得应用 o 后还原为 upright_dyn）
+        let inverse_for_storage = |img: &image::DynamicImage, orient: u16| -> image::DynamicImage {
+            match orient {
+                2 => img.fliph(),
+                3 => img.rotate180(),
+                4 => img.flipv(),
+                5 => img.rotate90().fliph(),  // 5 为自逆（transpose）
+                6 => img.rotate270(),         // 6 为顺时针 90°，逆变换为逆时针 90°
+                7 => img.rotate270().fliph(), // 7 为自逆（transverse）
+                8 => img.rotate90(),          // 8 为逆时针 90°，逆变换为顺时针 90°
+                _ => img.clone(),
+            }
+        };
+
+        let inject_exif = |jpeg: &[u8], orient: u16, big_endian: bool| -> Vec<u8> {
+            assert_eq!(&jpeg[0..2], &[0xFF, 0xD8]);
+            let mut exif = Vec::from(&b"Exif\0\0"[..]);
+            if big_endian {
+                exif.extend_from_slice(b"MM");
+                exif.extend_from_slice(&42u16.to_be_bytes());
+                exif.extend_from_slice(&8u32.to_be_bytes());
+                exif.extend_from_slice(&1u16.to_be_bytes());
+                exif.extend_from_slice(&0x0112u16.to_be_bytes());
+                exif.extend_from_slice(&3u16.to_be_bytes());
+                exif.extend_from_slice(&1u32.to_be_bytes());
+                exif.extend_from_slice(&orient.to_be_bytes());
+                exif.extend_from_slice(&0u16.to_be_bytes());
+                exif.extend_from_slice(&0u32.to_be_bytes());
+            } else {
+                exif.extend_from_slice(b"II");
+                exif.extend_from_slice(&42u16.to_le_bytes());
+                exif.extend_from_slice(&8u32.to_le_bytes());
+                exif.extend_from_slice(&1u16.to_le_bytes());
+                exif.extend_from_slice(&0x0112u16.to_le_bytes());
+                exif.extend_from_slice(&3u16.to_le_bytes());
+                exif.extend_from_slice(&1u32.to_le_bytes());
+                exif.extend_from_slice(&orient.to_le_bytes());
+                exif.extend_from_slice(&0u16.to_le_bytes());
+                exif.extend_from_slice(&0u32.to_le_bytes());
+            }
+            let seg_len = (exif.len() + 2) as u16;
+            let mut out = Vec::with_capacity(jpeg.len() + exif.len() + 4);
+            out.extend_from_slice(&jpeg[0..2]);
+            out.extend_from_slice(&[0xFF, 0xE1]);
+            out.extend_from_slice(&seg_len.to_be_bytes());
+            out.extend_from_slice(&exif);
+            out.extend_from_slice(&jpeg[2..]);
+            out
+        };
+
+        let check_quadrants = |bytes: &[u8], label: &str| {
+            let decoded = image::ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .unwrap()
+                .decode()
+                .unwrap()
+                .to_rgb8();
+            assert_eq!(
+                (decoded.width(), decoded.height()),
+                (64, 40),
+                "{} 方向归一后尺寸应为 64x40",
+                label
+            );
+            let tl = decoded.get_pixel(10, 10).0;
+            let tr = decoded.get_pixel(54, 10).0;
+            let bl = decoded.get_pixel(10, 30).0;
+            let br = decoded.get_pixel(54, 30).0;
+            assert!(
+                tl[0] > 180 && tl[1] < 80 && tl[2] < 80,
+                "{} TL 应为红色: {:?}",
+                label,
+                tl
+            );
+            assert!(
+                tr[1] > 160 && tr[0] < 80 && tr[2] < 80,
+                "{} TR 应为绿色: {:?}",
+                label,
+                tr
+            );
+            assert!(
+                bl[2] > 180 && bl[0] < 80 && bl[1] < 90,
+                "{} BL 应为蓝色: {:?}",
+                label,
+                bl
+            );
+            assert!(
+                br[0] > 180 && br[1] > 170 && br[2] < 80,
+                "{} BR 应为黄色: {:?}",
+                label,
+                br
+            );
+        };
+
+        for orient in 1u16..=8 {
+            let stored = inverse_for_storage(&upright_dyn, orient);
+            let mut raw_jpg = Vec::new();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut raw_jpg, 99);
+            enc.encode_image(&stored.to_rgb8()).unwrap();
+            let jpg = inject_exif(&raw_jpg, orient, orient % 2 == 0);
+            assert_eq!(read_exif_orientation(&jpg), Some(orient));
+
+            // 1. 保持 JPEG（质量 75 保证比 q=99 更小，必走重编码分支）
+            let cfg_jpg =
+                serde_json::json!({ "enableCompression": true, "compressionQuality": 75 });
+            let (out_j, fmt_j, _) = process_image_with_config(&jpg, "jpg", &cfg_jpg).unwrap();
+            assert_eq!(fmt_j, "jpg");
+            assert_eq!(
+                read_exif_orientation(&out_j),
+                None,
+                "重编码 JPEG 不应残留旧 EXIF 方向"
+            );
+            check_quadrants(&out_j, &format!("orient={} jpg", orient));
+
+            // 2. 转 PNG
+            let cfg_png = serde_json::json!({ "enableCompression": true, "convertToPng": true, "compressionQuality": 80 });
+            let (out_p, fmt_p, _) = process_image_with_config(&jpg, "jpg", &cfg_png).unwrap();
+            assert_eq!(fmt_p, "png");
+            check_quadrants(&out_p, &format!("orient={} png", orient));
+
+            // 3. 转 WebP（经 ImageMagick -auto-orient -strip）
+            let cfg_webp = serde_json::json!({ "enableCompression": true, "convertToWebp": true, "compressionQuality": 85 });
+            let (out_w, fmt_w, is_webp) =
+                process_image_with_config(&jpg, "jpg", &cfg_webp).unwrap();
+            assert_eq!(fmt_w, "webp");
+            assert!(is_webp);
+            check_quadrants(&out_w, &format!("orient={} webp", orient));
+        }
+    }
+
+    #[test]
+    fn test_staged_upload_drop_cleans_tmp_and_publish_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        // 未调用 publish 即 Drop：不留下任何文件
+        {
+            let staged = stage_uploaded_file(b"hello-world", "dropme.png", dir.path()).unwrap();
+            assert!(staged.path().exists());
+            assert!(!dir.path().join("dropme.png").exists());
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        // 正常 publish：仅留最终文件，不留 .tmp.*
+        let staged = stage_uploaded_file(b"final-bytes", "ok.png", dir.path()).unwrap();
+        let published = staged.publish().unwrap();
+        assert_eq!(std::fs::read(&published).unwrap(), b"final-bytes");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // cleanup_upload_staging(min_age_ms=0) 只清理 .tmp.*，不动正常文件
+        std::fs::write(dir.path().join(".tmp.crash.png.123"), b"partial").unwrap();
+        assert_eq!(cleanup_upload_staging(dir.path(), 0), 1);
+        assert!(dir.path().join("ok.png").exists());
+        assert!(!dir.path().join(".tmp.crash.png.123").exists());
     }
 }

@@ -41,7 +41,17 @@ fn open_db(path: &Path) -> Connection {
     }
     let conn = Connection::open(path).expect("打开 SQLite 数据库失败");
     conn.pragma_update(None, "journal_mode", "WAL").ok();
-    conn.pragma_update(None, "synchronous", "NORMAL").ok();
+    let sync_mode = match std::env::var("ONEIMG_SQLITE_SYNCHRONOUS")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "FULL" => "FULL",
+        "EXTRA" => "EXTRA",
+        _ => "NORMAL",
+    };
+    conn.pragma_update(None, "synchronous", sync_mode).ok();
     conn.pragma_update(None, "busy_timeout", 5000).ok();
     conn
 }
@@ -126,7 +136,13 @@ impl Db {
                     ON media(isDeleted, uploadedAt DESC, _id DESC, isNsfw, visibility, moderationStatus)
                     WHERE isDeleted = 0 AND isNsfw != 1
                       AND visibility != 'private'
-                      AND moderationStatus NOT IN ('pending','failed');",
+                      AND moderationStatus NOT IN ('pending','failed');
+                CREATE TABLE IF NOT EXISTS media_checksums (
+                    mediaId TEXT PRIMARY KEY,
+                    sha256 TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    createdAt TEXT NOT NULL
+                );",
             )
             .expect("初始化 media 表失败");
         // 若 sqlite_stat1 尚未包含访客可见部分索引统计，执行一次 ANALYZE 以启用无临时排序的索引扫描
@@ -439,7 +455,7 @@ impl Db {
 
     // ============ users ============
 
-    fn row_to_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
+    pub(crate) fn row_to_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
         Ok(User {
             id: row.get("_id")?,
             username: row.get("username")?,
@@ -596,7 +612,7 @@ impl Db {
 
     // ============ media ============
 
-    fn row_to_media(row: &rusqlite::Row<'_>) -> rusqlite::Result<Media> {
+    pub(crate) fn row_to_media(row: &rusqlite::Row<'_>) -> rusqlite::Result<Media> {
         Ok(Media {
             id: row.get("_id")?,
             uuid: row.get("uuid")?,
@@ -665,28 +681,102 @@ impl Db {
         Ok(())
     }
 
-    pub fn find_media_by_uuid(&self, uuid: &str) -> Option<Media> {
+    /// 单事务写入 media + media_checksums（记录入库时的最终文件 SHA-256，供后续静态损坏校验）。
+    pub fn insert_media_with_checksum(&self, media: &Media, sha256: &str) -> rusqlite::Result<()> {
+        let mut conn = self.media.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO media (
+                _id, uuid, originalName, filename, format, mimeType, mediaType, size, width, height,
+                duration, poster, coverUrl, isWebp, isDeleted, isNsfw, visibility, ownerId, ownerName,
+                ownerRole, uploadedBy, uploadedByType, apiKeyId, sourceUrl, ip, uploadedAt, updatedAt,
+                moderationStatus, moderationResult, moderationChecked, moderationVersion
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)",
+            params![
+                media.id, media.uuid, media.original_name, media.filename, media.format,
+                media.mime_type, media.media_type, media.size, media.width, media.height,
+                media.duration, media.poster, media.cover_url, media.is_webp as i64,
+                media.is_deleted as i64, media.is_nsfw as i64, media.visibility,
+                media.owner_id, media.owner_name, media.owner_role, media.uploaded_by,
+                media.uploaded_by_type, media.api_key_id, media.source_url, media.ip,
+                media.uploaded_at, media.updated_at, media.moderation_status,
+                media.moderation_result.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()),
+                media.moderation_checked as i64, media.moderation_version,
+            ],
+        )?;
+        if !sha256.is_empty() {
+            tx.execute(
+                "INSERT OR REPLACE INTO media_checksums (mediaId, sha256, size, createdAt) VALUES (?1, ?2, ?3, ?4)",
+                params![media.id, sha256, media.size, media.uploaded_at],
+            )?;
+        }
+        tx.commit()?;
+        self.bump_generation();
+        Ok(())
+    }
+
+    pub fn get_media_checksum(&self, media_id: &str) -> Option<String> {
         let conn = self.media.lock().unwrap();
         conn.query_row(
-            "SELECT * FROM media WHERE uuid = ?1",
-            params![uuid],
-            Self::row_to_media,
+            "SELECT sha256 FROM media_checksums WHERE mediaId = ?1",
+            params![media_id],
+            |r| r.get::<_, String>(0),
         )
         .optional()
         .ok()
         .flatten()
     }
 
+    pub fn upsert_media_checksum(&self, media_id: &str, sha256: &str, size: i64, created_at: &str) {
+        let conn = self.media.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO media_checksums (mediaId, sha256, size, createdAt) VALUES (?1, ?2, ?3, ?4)",
+            params![media_id, sha256, size, created_at],
+        );
+    }
+
+    pub fn delete_media_checksum(&self, media_id: &str) {
+        let conn = self.media.lock().unwrap();
+        let _ = conn.execute(
+            "DELETE FROM media_checksums WHERE mediaId = ?1",
+            params![media_id],
+        );
+    }
+
+    pub fn find_media_by_uuid(&self, uuid: &str) -> Option<Media> {
+        let conn = self.media.lock().unwrap();
+        match conn
+            .query_row(
+                "SELECT * FROM media WHERE uuid = ?1",
+                params![uuid],
+                Self::row_to_media,
+            )
+            .optional()
+        {
+            Ok(v) => v,
+            Err(e) => {
+                crate::log_error!("[Database] 读取 media(uuid={}) 行解析失败: {}", uuid, e);
+                None
+            }
+        }
+    }
+
     pub fn find_media_by_id(&self, id: &str) -> Option<Media> {
         let conn = self.media.lock().unwrap();
-        conn.query_row(
-            "SELECT * FROM media WHERE _id = ?1",
-            params![id],
-            Self::row_to_media,
-        )
-        .optional()
-        .ok()
-        .flatten()
+        match conn
+            .query_row(
+                "SELECT * FROM media WHERE _id = ?1",
+                params![id],
+                Self::row_to_media,
+            )
+            .optional()
+        {
+            Ok(v) => v,
+            Err(e) => {
+                crate::log_error!("[Database] 读取 media(_id={}) 行解析失败: {}", id, e);
+                None
+            }
+        }
     }
 
     pub fn find_media_by_ids_not_deleted(&self, ids: &[String]) -> Vec<Media> {
@@ -753,7 +843,21 @@ impl Db {
         };
         let rows = stmt.query_map(params, Self::row_to_media);
         match rows {
-            Ok(iter) => iter.filter_map(|r| r.ok()).collect(),
+            Ok(iter) => {
+                let mut out = Vec::new();
+                for item in iter {
+                    match item {
+                        Ok(m) => out.push(m),
+                        Err(e) => {
+                            crate::log_error!(
+                                "[Database] media 列表行解析失败（已跳过损坏行）: {}",
+                                e
+                            );
+                        }
+                    }
+                }
+                out
+            }
             Err(e) => {
                 crate::log_error!("[Database] media 查询失败: {}", e);
                 Vec::new()
@@ -842,7 +946,7 @@ impl Db {
 
     // ============ apikeys ============
 
-    fn row_to_apikey(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKey> {
+    pub(crate) fn row_to_apikey(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKey> {
         Ok(ApiKey {
             id: row.get("_id")?,
             key: row.get("key")?,
@@ -991,7 +1095,7 @@ impl Db {
 
     // ============ moderation_tasks ============
 
-    fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModerationTask> {
+    pub(crate) fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModerationTask> {
         Ok(ModerationTask {
             id: row.get("_id")?,
             image_id: row.get("imageId")?,
@@ -1087,7 +1191,7 @@ impl Db {
 
     // ============ ip_blacklist ============
 
-    fn row_to_blacklist(row: &rusqlite::Row<'_>) -> rusqlite::Result<BlacklistRecord> {
+    pub(crate) fn row_to_blacklist(row: &rusqlite::Row<'_>) -> rusqlite::Result<BlacklistRecord> {
         Ok(BlacklistRecord {
             id: row.get("_id")?,
             ip: row.get("ip")?,

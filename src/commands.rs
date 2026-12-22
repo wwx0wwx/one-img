@@ -4,8 +4,10 @@
 //! - `oneimg-rs snapshot-db <src-db-dir> <dst-db-dir>`（SQLite Online Backup API 导出 + quick_check）
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const DB_FILES: [&str; 6] = [
@@ -70,8 +72,49 @@ fn verify_quick_check(conn: &Connection, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 流式计算文件 SHA-256（固定 64 KiB 缓冲，大视频不占内存）。
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("打开文件计算摘要失败 ({}): {}", path.display(), e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("读取文件计算摘要失败 ({}): {}", path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 /// snapshot-db：使用 SQLite Online Backup API 将 6 个数据库（含 WAL 中全部已提交记录）
-/// 导出为自包含单文件库，并对源/目标分别执行 PRAGMA quick_check。
+/// 原子导出为自包含单文件库。全部 6 库均在临时暂存目录完成导出与 `PRAGMA quick_check`
+/// 后才整体替换目标目录；任一步失败均不会修改已有目标目录中的任何旧文件。
 pub fn snapshot_db(args: &[String]) -> i32 {
     if args.len() != 2 {
         eprintln!("用法: oneimg-rs snapshot-db <源db目录> <目标db目录>");
@@ -83,22 +126,54 @@ pub fn snapshot_db(args: &[String]) -> i32 {
         if !src_dir.is_dir() {
             return Err(format!("源数据库目录不存在: {}", src_dir.display()));
         }
-        std::fs::create_dir_all(dst_dir)
-            .map_err(|e| format!("创建目标数据库目录失败 ({}): {}", dst_dir.display(), e))?;
+        if dst_dir.exists() {
+            if !dst_dir.is_dir() {
+                return Err(format!("目标路径不是目录: {}", dst_dir.display()));
+            }
+            // 保护已有目录：若包含非 OneImg 数据库文件则拒绝覆盖，防止误操作
+            for entry in std::fs::read_dir(dst_dir)
+                .map_err(|e| format!("读取目标目录失败 ({}): {}", dst_dir.display(), e))?
+            {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let fname = entry.file_name().to_string_lossy().to_string();
+                let allowed = DB_FILES.iter().any(|db| {
+                    fname == *db || fname == format!("{}-wal", db) || fname == format!("{}-shm", db)
+                });
+                if !allowed {
+                    return Err(format!(
+                        "目标目录包含非数据库文件 ({})，请指定新的空目录",
+                        fname
+                    ));
+                }
+            }
+        }
+
+        let abs_dst = if dst_dir.is_absolute() {
+            dst_dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| format!("获取当前目录失败: {}", e))?
+                .join(dst_dir)
+        };
+        let parent = abs_dst
+            .parent()
+            .ok_or_else(|| format!("无法确定目标目录的父目录: {}", abs_dst.display()))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目标父目录失败 ({}): {}", parent.display(), e))?;
+
+        let stage_dir = parent.join(format!(".snapshot-db-stage-{}", crate::utils::uuid_v4()));
+        std::fs::create_dir(&stage_dir)
+            .map_err(|e| format!("创建导出暂存目录失败 ({}): {}", stage_dir.display(), e))?;
+        let mut stage_guard = TempDirGuard::new(stage_dir.clone());
 
         for name in DB_FILES {
             let src_path = src_dir.join(name);
-            let dst_path = dst_dir.join(name);
+            let staged_path = stage_dir.join(name);
             let src_conn = open_existing_db(&src_path)?;
             verify_quick_check(&src_conn, &format!("源库 {}", name))?;
 
-            // 目标库每次全新创建，避免混入旧页
-            if dst_path.exists() {
-                std::fs::remove_file(&dst_path)
-                    .map_err(|e| format!("清理目标文件失败 ({}): {}", dst_path.display(), e))?;
-            }
-            let mut dst_conn = Connection::open(&dst_path)
-                .map_err(|e| format!("创建导出库失败 ({}): {}", dst_path.display(), e))?;
+            let mut dst_conn = Connection::open(&staged_path)
+                .map_err(|e| format!("创建导出库失败 ({}): {}", staged_path.display(), e))?;
             {
                 let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
                     .map_err(|e| format!("初始化备份失败 ({}): {}", name, e))?;
@@ -118,11 +193,136 @@ pub fn snapshot_db(args: &[String]) -> i32 {
             drop(src_conn);
 
             for suffix in ["-wal", "-shm"] {
-                let extra = dst_dir.join(format!("{}{}", name, suffix));
+                let extra = stage_dir.join(format!("{}{}", name, suffix));
                 if extra.exists() {
                     return Err(format!("导出库存在意外附属文件: {}", extra.display()));
                 }
             }
+        }
+
+        // 全部 6 库导出并校验通过后，再原子替换目标目录
+        if !abs_dst.exists() {
+            std::fs::rename(&stage_dir, &abs_dst)
+                .map_err(|e| format!("提交导出目录失败 ({}): {}", abs_dst.display(), e))?;
+            stage_guard.disarm();
+        } else {
+            let old_backup = parent.join(format!(".snapshot-db-old-{}", crate::utils::uuid_v4()));
+            std::fs::rename(&abs_dst, &old_backup)
+                .map_err(|e| format!("替换原有目标目录失败 ({}): {}", abs_dst.display(), e))?;
+            if let Err(e) = std::fs::rename(&stage_dir, &abs_dst) {
+                let _ = std::fs::rename(&old_backup, &abs_dst);
+                return Err(format!("提交新导出目录失败 ({}): {}", abs_dst.display(), e));
+            }
+            stage_guard.disarm();
+            let _ = std::fs::remove_dir_all(&old_backup);
+        }
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{}", e);
+            1
+        }
+    }
+}
+
+/// backfill-sha256：为历史未记录 SHA-256 的媒体补建内容摘要基线（仅补齐缺失条目，绝不覆盖已有摘要）。
+pub fn backfill_sha256(args: &[String]) -> i32 {
+    let root = match args {
+        [] => data_root_from_env(),
+        [dir] if !dir.starts_with('-') => PathBuf::from(dir),
+        _ => {
+            eprintln!("用法: oneimg-rs backfill-sha256 [数据目录]");
+            return 2;
+        }
+    };
+    let db_path = root.join("db").join("media.db");
+    let uploads_dir = root.join("uploads");
+    let run = || -> Result<(), String> {
+        let mut conn = open_existing_db(&db_path)?;
+        verify_quick_check(&conn, "media.db")?;
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS media_checksums (
+                mediaId TEXT PRIMARY KEY,
+                sha256 TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                createdAt TEXT NOT NULL
+            )",
+            [],
+        )
+        .map_err(|e| format!("初始化 media_checksums 表失败: {}", e))?;
+
+        let existing: HashSet<String> = {
+            let mut stmt = conn
+                .prepare("SELECT mediaId FROM media_checksums")
+                .map_err(|e| format!("读取 media_checksums 失败: {}", e))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("查询 media_checksums 失败: {}", e))?
+                .collect::<Result<HashSet<_>, _>>()
+                .map_err(|e| format!("media_checksums 行损坏: {}", e))?;
+            rows
+        };
+
+        let items: Vec<crate::models::Media> = {
+            let mut stmt = conn
+                .prepare("SELECT * FROM media")
+                .map_err(|e| format!("查询 media 表失败: {}", e))?;
+            let rows = stmt
+                .query_map([], crate::db::Db::row_to_media)
+                .map_err(|e| format!("读取 media 表失败: {}", e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("media 行数据损坏: {}", e))?;
+            rows
+        };
+
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        let mut missing = 0usize;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开启事务失败: {}", e))?;
+        for m in &items {
+            if existing.contains(&m.id) {
+                skipped += 1;
+                continue;
+            }
+            let fpath = uploads_dir.join(&m.filename);
+            let Ok(meta) = std::fs::metadata(&fpath) else {
+                missing += 1;
+                eprintln!(
+                    "[backfill-sha256] 缺失文件，跳过: {} ({})",
+                    m.filename, m.id
+                );
+                continue;
+            };
+            if meta.len() != u64::try_from(m.size).unwrap_or(u64::MAX) {
+                missing += 1;
+                eprintln!(
+                    "[backfill-sha256] 文件大小与数据库不一致，跳过: {} (db={}, disk={})",
+                    m.filename,
+                    m.size,
+                    meta.len()
+                );
+                continue;
+            }
+            let digest = sha256_file_hex(&fpath)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO media_checksums (mediaId, sha256, size, createdAt) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![m.id, digest, m.size, m.uploaded_at],
+            )
+            .map_err(|e| format!("写入摘要失败 ({}): {}", m.id, e))?;
+            added += 1;
+        }
+        tx.commit().map_err(|e| format!("提交事务失败: {}", e))?;
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        println!(
+            "SHA-256 基线补建完成: added={}, skipped={}, missing={}",
+            added, skipped, missing
+        );
+        if missing > 0 {
+            return Err(format!("有 {} 个媒体文件缺失或尺寸不符", missing));
         }
         Ok(())
     };
@@ -282,31 +482,20 @@ pub fn check_data(args: &[String]) -> i32 {
         verify_quick_check(&tasks, "moderation_tasks.db")?;
         verify_quick_check(&blacklist, "ip_blacklist.db")?;
 
-        // 2. 全表严格读行校验（禁止 filter_map(Result::ok) 静默跳过损坏行）
-        let user_rows: Vec<(String, String)> = {
+        // 2. 全表严格读行校验：直接复用运行时行解析器（覆盖全部列，零字段漂移）
+        let user_rows: Vec<crate::models::User> = {
             let mut stmt = users
-                .prepare("SELECT _id, username, password, role, status, requirePasswordChange, tokenVersion, createdAt, updatedAt, lastLoginAt FROM users")
+                .prepare("SELECT * FROM users")
                 .map_err(|e| format!("users 表查询失败: {}", e))?;
             let rows = stmt
-                .query_map([], |r| {
-                    let id: String = r.get(0)?;
-                    let _username: String = r.get(1)?;
-                    let _password: String = r.get(2)?;
-                    let role: String = r.get(3)?;
-                    let _status: String = r.get(4)?;
-                    let _rpc: i64 = r.get(5)?;
-                    let _tv: i64 = r.get(6)?;
-                    let _created: String = r.get(7)?;
-                    let _updated: String = r.get(8)?;
-                    let _last_login: Option<String> = r.get(9)?;
-                    Ok((id, role))
-                })
+                .query_map([], crate::db::Db::row_to_user)
                 .map_err(|e| format!("users 表读取失败: {}", e))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("users 行数据损坏: {}", e))?;
+                .enumerate()
+                .map(|(idx, r)| r.map_err(|e| format!("users 第 {} 行数据损坏: {}", idx + 1, e)))
+                .collect::<Result<Vec<_>, _>>()?;
             rows
         };
-        let admin_count = user_rows.iter().filter(|(_, role)| role == "admin").count();
+        let admin_count = user_rows.iter().filter(|u| u.role == "admin").count();
 
         let setting_rows: Vec<(String, String)> = {
             let mut stmt = settings
@@ -322,8 +511,9 @@ pub fn check_data(args: &[String]) -> i32 {
                     Ok((key, val))
                 })
                 .map_err(|e| format!("settings 表读取失败: {}", e))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("settings 行数据损坏: {}", e))?;
+                .enumerate()
+                .map(|(idx, r)| r.map_err(|e| format!("settings 第 {} 行数据损坏: {}", idx + 1, e)))
+                .collect::<Result<Vec<_>, _>>()?;
             rows
         };
         let mut has_app_settings = false;
@@ -338,156 +528,194 @@ pub fn check_data(args: &[String]) -> i32 {
             return Err("核心数据不完整".to_string());
         }
 
-        // 校验 ip_blacklist 表结构与全部行
+        // 校验 ip_blacklist 表全部列（复用 Db::row_to_blacklist）
         {
             let mut stmt = blacklist
-                .prepare("SELECT _id, ip, reason, createdAt FROM ip_blacklist")
+                .prepare("SELECT * FROM ip_blacklist")
                 .map_err(|e| format!("ip_blacklist 表查询失败: {}", e))?;
-            let _rows: Vec<(String, String, String, String)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            let _rows: Vec<crate::models::BlacklistRecord> = stmt
+                .query_map([], crate::db::Db::row_to_blacklist)
                 .map_err(|e| format!("ip_blacklist 表读取失败: {}", e))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("ip_blacklist 行数据损坏: {}", e))?;
+                .enumerate()
+                .map(|(idx, r)| {
+                    r.map_err(|e| format!("ip_blacklist 第 {} 行数据损坏: {}", idx + 1, e))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
         }
 
-        let user_set: std::collections::HashSet<String> =
-            user_rows.into_iter().map(|(id, _)| id).collect();
+        let user_set: HashSet<String> = user_rows.into_iter().map(|u| u.id).collect();
 
-        let media_rows: Vec<(String, String, i64, Option<String>, String)> = {
+        // 校验 media 表全部 36 列（复用 Db::row_to_media，确保 poster/coverUrl/sourceUrl 等任何列损坏必拦截）
+        let media_rows: Vec<crate::models::Media> = {
             let mut stmt = media
-                .prepare(
-                    "SELECT _id, uuid, originalName, filename, format, mimeType, mediaType, size, width, height, duration,
-                            isWebp, isDeleted, isNsfw, visibility, ownerId, ownerName, ownerRole, uploadedBy, uploadedByType,
-                            uploadedAt, updatedAt, moderationStatus, moderationChecked, moderationVersion
-                     FROM media",
-                )
+                .prepare("SELECT * FROM media")
                 .map_err(|e| format!("media 表查询失败: {}", e))?;
             let rows = stmt
                 .query_map([], |r| {
-                    let id: String = r.get(0)?;
-                    let _uuid: String = r.get(1)?;
-                    let _orig: String = r.get(2)?;
-                    let filename: String = r.get(3)?;
-                    let _format: String = r.get(4)?;
-                    let _mime: String = r.get(5)?;
-                    let _mtype: String = r.get(6)?;
-                    let size: i64 = r.get(7)?;
-                    let width: i64 = r.get(8)?;
-                    let height: i64 = r.get(9)?;
-                    let _duration: f64 = r.get(10)?;
-                    let _is_webp: i64 = r.get(11)?;
-                    let _is_deleted: i64 = r.get(12)?;
-                    let _is_nsfw: i64 = r.get(13)?;
-                    let _vis: String = r.get(14)?;
-                    let owner_id: Option<String> = r.get(15)?;
-                    let _owner_name: String = r.get(16)?;
-                    let _owner_role: String = r.get(17)?;
-                    let _uploaded_by: String = r.get(18)?;
-                    let _uploaded_by_type: String = r.get(19)?;
-                    let _uploaded_at: String = r.get(20)?;
-                    let _updated_at: String = r.get(21)?;
-                    let mod_status: String = r.get(22)?;
-                    let _mod_checked: i64 = r.get(23)?;
-                    let _mod_ver: i64 = r.get(24)?;
-                    if size < 0 || width < 0 || height < 0 {
-                        return Err(rusqlite::Error::IntegralValueOutOfRange(7, size));
+                    let m = crate::db::Db::row_to_media(r)?;
+                    // 校验非空 moderationResult 字符串是否为合法 JSON
+                    if let Some(raw_res) = r.get::<_, Option<String>>("moderationResult")? {
+                        if !raw_res.trim().is_empty()
+                            && serde_json::from_str::<serde_json::Value>(&raw_res).is_err()
+                        {
+                            return Err(rusqlite::Error::InvalidColumnType(
+                                28,
+                                "moderationResult".to_string(),
+                                rusqlite::types::Type::Text,
+                            ));
+                        }
                     }
-                    Ok((id, filename, size, owner_id, mod_status))
+                    if m.size < 0 || m.width < 0 || m.height < 0 {
+                        return Err(rusqlite::Error::IntegralValueOutOfRange(7, m.size));
+                    }
+                    Ok(m)
                 })
                 .map_err(|e| format!("media 表读取失败: {}", e))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("media 行数据损坏: {}", e))?;
+                .enumerate()
+                .map(|(idx, r)| r.map_err(|e| format!("media 第 {} 行数据损坏: {}", idx + 1, e)))
+                .collect::<Result<Vec<_>, _>>()?;
             rows
         };
 
-        let mut uploads_set: std::collections::HashSet<String> = std::fs::read_dir(&uploads_dir)
-            .map_err(|e| e.to_string())?
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .collect();
+        // 读取可选的 media_checksums 内容摘要基线（兼容历史无该表的旧库）
+        let has_checksum_table: bool = media
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_checksums'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| format!("检查 media_checksums 表失败: {}", e))?
+            .is_some();
+        let checksum_map: HashMap<String, (String, i64)> = if has_checksum_table {
+            let mut stmt = media
+                .prepare("SELECT mediaId, sha256, size, createdAt FROM media_checksums")
+                .map_err(|e| format!("media_checksums 表查询失败: {}", e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let id: String = r.get(0)?;
+                    let sha: String = r.get(1)?;
+                    let sz: i64 = r.get(2)?;
+                    let _created: String = r.get(3)?;
+                    Ok((id, (sha, sz)))
+                })
+                .map_err(|e| format!("media_checksums 表读取失败: {}", e))?
+                .enumerate()
+                .map(|(idx, r)| {
+                    r.map_err(|e| format!("media_checksums 第 {} 行数据损坏: {}", idx + 1, e))
+                })
+                .collect::<Result<HashMap<_, _>, _>>()?;
+            rows
+        } else {
+            HashMap::new()
+        };
 
-        let all_tasks: Vec<(String, String)> = {
+        let mut uploads_set: HashSet<String> = HashSet::new();
+        let mut staging_tmp: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(&uploads_dir).map_err(|e| e.to_string())? {
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname.starts_with(".tmp.") {
+                staging_tmp.push(fname);
+            } else {
+                uploads_set.insert(fname);
+            }
+        }
+
+        // 校验 moderation_tasks 全部列（复用 Db::row_to_task）
+        let all_tasks: Vec<crate::models::ModerationTask> = {
             let mut stmt = tasks
-                .prepare("SELECT _id, imageId, imageUuid, filename, version, status, claimToken, retryCount, createdAt, updatedAt FROM moderation_tasks")
+                .prepare("SELECT * FROM moderation_tasks")
                 .map_err(|e| format!("moderation_tasks 表查询失败: {}", e))?;
             let rows = stmt
                 .query_map([], |r| {
-                    let _id: String = r.get(0)?;
-                    let image_id: String = r.get(1)?;
-                    let _image_uuid: String = r.get(2)?;
-                    let _filename: String = r.get(3)?;
-                    let _ver: Option<i64> = r.get(4)?;
-                    let status: String = r.get(5)?;
-                    let _claim: Option<String> = r.get(6)?;
-                    let _retry: i64 = r.get(7)?;
-                    let _created: String = r.get(8)?;
-                    let _updated: String = r.get(9)?;
-                    Ok((image_id, status))
+                    let t = crate::db::Db::row_to_task(r)?;
+                    if let Some(raw_res) = r.get::<_, Option<String>>("result")? {
+                        if !raw_res.trim().is_empty()
+                            && serde_json::from_str::<serde_json::Value>(&raw_res).is_err()
+                        {
+                            return Err(rusqlite::Error::InvalidColumnType(
+                                8,
+                                "result".to_string(),
+                                rusqlite::types::Type::Text,
+                            ));
+                        }
+                    }
+                    Ok(t)
                 })
                 .map_err(|e| format!("moderation_tasks 表读取失败: {}", e))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("moderation_tasks 行数据损坏: {}", e))?;
+                .enumerate()
+                .map(|(idx, r)| {
+                    r.map_err(|e| format!("moderation_tasks 第 {} 行数据损坏: {}", idx + 1, e))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             rows
         };
-        let active_task_ids: std::collections::HashSet<String> = all_tasks
+        let active_task_ids: HashSet<String> = all_tasks
             .into_iter()
-            .filter(|(_, status)| matches!(status.as_str(), "pending" | "processing" | "failed"))
-            .map(|(image_id, _)| image_id)
+            .filter(|t| matches!(t.status.as_str(), "pending" | "processing" | "failed"))
+            .map(|t| t.image_id)
             .collect();
 
-        let key_rows: Vec<Option<String>> = {
+        // 校验 apikeys 全部列（复用 Db::row_to_apikey）
+        let key_rows: Vec<crate::models::ApiKey> = {
             let mut stmt = keys
-                .prepare("SELECT _id, key, keyPrefix, name, isDefault, enabled, ownerUserId, ownerUsername, createdAt, updatedAt FROM apikeys")
+                .prepare("SELECT * FROM apikeys")
                 .map_err(|e| format!("apikeys 表查询失败: {}", e))?;
             let rows = stmt
-                .query_map([], |r| {
-                    let _id: String = r.get(0)?;
-                    let _key: String = r.get(1)?;
-                    let _prefix: Option<String> = r.get(2)?;
-                    let _name: String = r.get(3)?;
-                    let _is_def: i64 = r.get(4)?;
-                    let _enabled: i64 = r.get(5)?;
-                    let owner_id: Option<String> = r.get(6)?;
-                    let _owner_name: Option<String> = r.get(7)?;
-                    let _created: String = r.get(8)?;
-                    let _updated: String = r.get(9)?;
-                    Ok(owner_id)
-                })
+                .query_map([], crate::db::Db::row_to_apikey)
                 .map_err(|e| format!("apikeys 表读取失败: {}", e))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("apikeys 行数据损坏: {}", e))?;
+                .enumerate()
+                .map(|(idx, r)| r.map_err(|e| format!("apikeys 第 {} 行数据损坏: {}", idx + 1, e)))
+                .collect::<Result<Vec<_>, _>>()?;
             rows
         };
 
         let mut missing = 0i64;
+        let mut corrupted = 0i64;
         let mut detached = 0i64;
         let mut no_task = 0i64;
-        let media_id_set: std::collections::HashSet<&str> =
-            media_rows.iter().map(|m| m.0.as_str()).collect();
-        for (id, filename, size, owner_id, moderation_status) in &media_rows {
-            let plain = std::path::Path::new(filename)
+        let media_id_set: HashSet<&str> = media_rows.iter().map(|m| m.id.as_str()).collect();
+        for m in &media_rows {
+            let plain = Path::new(&m.filename)
                 .file_name()
                 .map(|f| f.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let expected_size = u64::try_from(*size).unwrap_or(u64::MAX);
-            let size_ok = uploads_set.remove(filename)
-                && std::fs::metadata(uploads_dir.join(filename))
-                    .map(|m| m.len() == expected_size)
+            let expected_size = u64::try_from(m.size).unwrap_or(u64::MAX);
+            let fpath = uploads_dir.join(&m.filename);
+            let size_ok = uploads_set.remove(&m.filename)
+                && std::fs::metadata(&fpath)
+                    .map(|meta| meta.len() == expected_size)
                     .unwrap_or(false);
-            if filename.is_empty() || plain != *filename || !size_ok {
+            if m.filename.is_empty() || plain != m.filename || !size_ok {
                 missing += 1;
+            } else if let Some((expected_sha, expected_ck_size)) = checksum_map.get(&m.id) {
+                let actual_sha = sha256_file_hex(&fpath)?;
+                if &actual_sha != expected_sha || *expected_ck_size != m.size {
+                    corrupted += 1;
+                    eprintln!(
+                        "[check-data] 文件内容 SHA-256 校验失败: {} (mediaId={}, 预期={}, 实际={})",
+                        m.filename, m.id, expected_sha, actual_sha
+                    );
+                }
             }
-            if owner_id.as_deref().is_some_and(|o| !user_set.contains(o)) {
+            if m.owner_id.as_deref().is_some_and(|o| !user_set.contains(o)) {
                 detached += 1;
             }
-            if moderation_status == "pending" && !active_task_ids.contains(id) {
+            if m.moderation_status == "pending" && !active_task_ids.contains(&m.id) {
                 no_task += 1;
             }
         }
         let mut detached_keys = 0i64;
-        for owner in &key_rows {
-            if owner.as_deref().is_some_and(|o| !user_set.contains(o)) {
+        for key in &key_rows {
+            if key
+                .owner_user_id
+                .as_deref()
+                .is_some_and(|o| !user_set.contains(o))
+            {
                 detached_keys += 1;
             }
         }
@@ -497,18 +725,37 @@ pub fn check_data(args: &[String]) -> i32 {
             .count();
 
         let extra_files = uploads_set.len();
+        if !staging_tmp.is_empty() {
+            staging_tmp.sort();
+            eprintln!(
+                "[check-data] 提示：检测到 {} 个未发布上传暂存文件（重启服务将自动清理）: {:?}",
+                staging_tmp.len(),
+                &staging_tmp[..staging_tmp.len().min(10)]
+            );
+        }
+        if extra_files > 0 {
+            let mut extras: Vec<&str> = uploads_set.iter().map(|s| s.as_str()).collect();
+            extras.sort();
+            eprintln!(
+                "[check-data] 提示：uploads 目录存在 {} 个未登记文件（请人工核对后决定保留或清理）: {:?}",
+                extra_files,
+                &extras[..extras.len().min(10)]
+            );
+        }
         println!(
-            "{{ users: {}, media: {}, keys: {}, orphanTasks: {}, missing: {}, detached: {}, noTask: {}, extraFiles: {} }}",
+            "{{ users: {}, media: {}, keys: {}, orphanTasks: {}, missing: {}, corrupted: {}, detached: {}, noTask: {}, extraFiles: {} }}",
             user_set.len(),
             media_rows.len(),
             key_rows.len(),
             orphan_tasks,
             missing,
+            corrupted,
             detached + detached_keys,
             no_task,
             extra_files
         );
-        if missing > 0 || (strict && (detached + detached_keys > 0 || no_task > 0)) {
+        if missing > 0 || corrupted > 0 || (strict && (detached + detached_keys > 0 || no_task > 0))
+        {
             return Err(String::new()); // 已打印摘要，仅以退出码表达失败
         }
         Ok(())
@@ -531,8 +778,9 @@ pub fn usage() {
 用法:
   oneimg-rs                                 启动服务（环境变量见 README）
   oneimg-rs reset-password <username>       从 stdin 读取新密码（8-128 位单行）重置并强制下次改密
-  oneimg-rs check-data [目录] [--strict]    离线一致性检查（6 库 quick_check + 严格行校验）
-  oneimg-rs snapshot-db <源db目录> <目标db目录>  SQLite Backup API 导出自包含数据库副本",
+  oneimg-rs check-data [目录] [--strict]    离线一致性检查（6 库 quick_check + 全字段行校验 + SHA-256 核对）
+  oneimg-rs snapshot-db <源db目录> <目标db目录>  SQLite Backup API 原子导出自包含数据库副本
+  oneimg-rs backfill-sha256 [目录]          为历史媒体补建入库 SHA-256 摘要基线（不覆盖已有记录）",
         env!("CARGO_PKG_VERSION")
     );
 }

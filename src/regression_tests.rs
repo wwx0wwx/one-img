@@ -565,3 +565,197 @@ fn test_header_request_sanity() {
         .body(())
         .unwrap();
 }
+
+#[test]
+fn test_check_data_rejects_corrupt_poster_bitflip_and_atomic_snapshot_db() {
+    let (dir, state) = make_test_app();
+    let payload = b"\x89PNG\r\n\x1a\nfake-png-content-for-sha256-check".to_vec();
+    let fname = "sha-check-item.png";
+    std::fs::write(state.config.uploads_dir().join(fname), &payload).unwrap();
+    let sha = crate::utils::sha256_hex(&payload);
+    let now = crate::utils::iso_now();
+    let m = Media {
+        id: "m-sha-1".into(),
+        uuid: crate::utils::uuid_v4(),
+        original_name: "Check.PNG".into(),
+        filename: fname.into(),
+        format: "png".into(),
+        mime_type: "image/png".into(),
+        media_type: "image".into(),
+        size: payload.len() as i64,
+        width: 10,
+        height: 10,
+        duration: 0.0,
+        poster: String::new(),
+        cover_url: String::new(),
+        is_webp: false,
+        is_deleted: false,
+        is_nsfw: false,
+        visibility: "public".into(),
+        owner_id: None,
+        owner_name: "admin".into(),
+        owner_role: "admin".into(),
+        uploaded_by: "admin".into(),
+        uploaded_by_type: "user".into(),
+        api_key_id: None,
+        source_url: String::new(),
+        ip: "127.0.0.1".into(),
+        uploaded_at: now.clone(),
+        updated_at: now.clone(),
+        moderation_status: "skipped".into(),
+        moderation_result: Some(json!({ "skipped": true })),
+        moderation_error: None,
+        moderation_checked: true,
+        moderation_version: 0,
+        deleted_at: None,
+        deleted_by: None,
+        unmarked_at: None,
+        unmarked_by: None,
+    };
+    state.db.insert_media_with_checksum(&m, &sha).unwrap();
+    state.db.checkpoint_all();
+
+    // 1. 健康态 check-data --strict 通过
+    assert_eq!(
+        crate::commands::check_data(&[
+            dir.path().to_string_lossy().to_string(),
+            "--strict".to_string()
+        ]),
+        0
+    );
+
+    // 2. 修复 C：同大小单字节翻转源文件 → check-data --strict 必须通过 media_checksums 拦截
+    let mut flipped = payload.clone();
+    flipped[1] ^= 0xFF;
+    std::fs::write(state.config.uploads_dir().join(fname), &flipped).unwrap();
+    assert_ne!(
+        crate::commands::check_data(&[
+            dir.path().to_string_lossy().to_string(),
+            "--strict".to_string()
+        ]),
+        0,
+        "源文件同大小位翻转必须被 check-data 拦截"
+    );
+    // 恢复健康字节
+    std::fs::write(state.config.uploads_dir().join(fname), &payload).unwrap();
+    assert_eq!(
+        crate::commands::check_data(&[
+            dir.path().to_string_lossy().to_string(),
+            "--strict".to_string()
+        ]),
+        0
+    );
+
+    // 3. 修复 B：把 poster 改成 BLOB → 复用运行时 row_to_media 的 check-data 必须拒绝
+    {
+        let conn = state.db.media.lock().unwrap();
+        conn.execute(
+            "UPDATE media SET poster = CAST('test' AS BLOB) WHERE _id = 'm-sha-1'",
+            [],
+        )
+        .unwrap();
+    }
+    state.db.checkpoint_all();
+    assert_ne!(
+        crate::commands::check_data(&[
+            dir.path().to_string_lossy().to_string(),
+            "--strict".to_string()
+        ]),
+        0,
+        "poster 列类型损坏必须被 check-data --strict 拦截"
+    );
+    // 修复 poster，测试非法 JSON moderationResult 也必须被拦截
+    {
+        let conn = state.db.media.lock().unwrap();
+        conn.execute(
+            "UPDATE media SET poster = '', moderationResult = '{not-json' WHERE _id = 'm-sha-1'",
+            [],
+        )
+        .unwrap();
+    }
+    state.db.checkpoint_all();
+    assert_ne!(
+        crate::commands::check_data(&[
+            dir.path().to_string_lossy().to_string(),
+            "--strict".to_string()
+        ]),
+        0,
+        "moderationResult 非法 JSON 必须被 check-data --strict 拦截"
+    );
+    // 恢复健康态
+    {
+        let conn = state.db.media.lock().unwrap();
+        conn.execute(
+            "UPDATE media SET moderationResult = '{\"skipped\":true}' WHERE _id = 'm-sha-1'",
+            [],
+        )
+        .unwrap();
+    }
+    state.db.checkpoint_all();
+
+    // 4. 修复 F：snapshot-db 失败时不得修改目标目录中已有的旧导出
+    let dst = dir.path().join("snap-out");
+    assert_eq!(
+        crate::commands::snapshot_db(&[
+            dir.path().join("db").to_string_lossy().to_string(),
+            dst.to_string_lossy().to_string(),
+        ]),
+        0
+    );
+    let before_users = std::fs::read(dst.join("users.db")).unwrap();
+
+    // 构造修改了 users.db 但缺少 media.db 的不完整源目录
+    let incomplete = dir.path().join("incomplete-src");
+    std::fs::create_dir_all(&incomplete).unwrap();
+    for name in [
+        "users.db",
+        "apikeys.db",
+        "settings.db",
+        "moderation_tasks.db",
+        "ip_blacklist.db",
+    ] {
+        std::fs::copy(dst.join(name), incomplete.join(name)).unwrap();
+    }
+    {
+        let uconn = rusqlite::Connection::open(incomplete.join("users.db")).unwrap();
+        uconn
+            .execute(
+                "UPDATE users SET updatedAt = '2026-01-01T00:00:00.000Z'",
+                [],
+            )
+            .unwrap();
+    }
+    assert_ne!(
+        crate::commands::snapshot_db(&[
+            incomplete.to_string_lossy().to_string(),
+            dst.to_string_lossy().to_string(),
+        ]),
+        0,
+        "缺少 media.db 时 snapshot-db 必须返回非零"
+    );
+    assert_eq!(
+        std::fs::read(dst.join("users.db")).unwrap(),
+        before_users,
+        "snapshot-db 失败后目标目录中的旧 users.db 不得被覆盖"
+    );
+
+    // 5. backfill-sha256：删除 media_checksums 后离线补建基线并再次检出位翻转
+    {
+        let conn = state.db.media.lock().unwrap();
+        conn.execute("DELETE FROM media_checksums", []).unwrap();
+    }
+    state.db.checkpoint_all();
+    assert_eq!(
+        crate::commands::backfill_sha256(&[dir.path().to_string_lossy().to_string()]),
+        0
+    );
+    std::fs::write(state.config.uploads_dir().join(fname), &flipped).unwrap();
+    assert_ne!(
+        crate::commands::check_data(&[
+            dir.path().to_string_lossy().to_string(),
+            "--strict".to_string()
+        ]),
+        0,
+        "backfill-sha256 补建基线后必须检出源文件静默损坏"
+    );
+}

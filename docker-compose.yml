@@ -6,7 +6,7 @@ services:
     build:
       context: .
       args:
-        APP_VERSION: "0.1.2"
+        APP_VERSION: "0.1.3"
     container_name: oneimg-rs
     restart: unless-stopped
     ports:

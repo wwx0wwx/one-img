@@ -187,16 +187,16 @@ pub async fn create_media_record(
     let uuid2 = uuid_v4();
     let uploads_dir = state.config.uploads_dir();
 
-    // 图片压缩/转码与文件落盘放入 spawn_blocking，避免阻塞 Tokio 异步工作线程
+    // 图片压缩/转码、SHA-256 摘要与原子暂存落盘放入 spawn_blocking，避免阻塞 Tokio 异步工作线程
     #[allow(clippy::type_complexity)]
-    let (buffer_len, final_format, is_webp, filename, path, mut width, mut height) = {
+    let (buffer_len, final_format, is_webp, filename, staged, file_sha256, mut width, mut height) = {
         let raw_buf = params.buffer.to_vec();
         let ext_clone = extension.clone();
         let media_type_clone = media_type.clone();
         let upload_cfg = params.upload_config.clone();
         let uuid_clone = uuid.clone();
         let uploads_dir_clone = uploads_dir.clone();
-        tokio::task::spawn_blocking(move || -> Result<(usize, String, bool, String, std::path::PathBuf, u32, u32), ApiError> {
+        tokio::task::spawn_blocking(move || -> Result<(usize, String, bool, String, crate::imageproc::StagedUploadFile, String, u32, u32), ApiError> {
             let mut buffer = raw_buf;
             let mut final_format = ext_clone.clone();
             let mut is_webp = false;
@@ -222,8 +222,10 @@ pub async fn create_media_record(
             }
 
             let filename = format!("{}.{}", uuid_clone, final_format);
-            let path = crate::imageproc::save_uploaded_file(&buffer, &filename, &uploads_dir_clone)?;
-            Ok((buffer.len(), final_format, is_webp, filename, path, width, height))
+            let file_sha256 = crate::utils::sha256_hex(&buffer);
+            // 先写同分区暂存文件，完成全部探测与校验后再原子发布到最终路径
+            let staged = crate::imageproc::stage_uploaded_file(&buffer, &filename, &uploads_dir_clone)?;
+            Ok((buffer.len(), final_format, is_webp, filename, staged, file_sha256, width, height))
         })
         .await
         .map_err(|_| ApiError::internal("媒体处理任务异常中止"))??
@@ -231,11 +233,16 @@ pub async fn create_media_record(
 
     let mut duration = 0.0f64;
     if media_type == "video" {
-        let (w, h, d) = crate::imageproc::probe_video(&path).await;
+        let (w, h, d) = crate::imageproc::probe_video(staged.path()).await;
         width = w;
         height = h;
         duration = d;
     }
+
+    // 原子发布暂存文件为最终文件名（此前任何中止/崩溃均只留 .tmp.*，不会出现半截最终文件）
+    let _published_path = tokio::task::spawn_blocking(move || staged.publish())
+        .await
+        .map_err(|_| ApiError::internal("发布媒体文件任务异常中止"))??;
 
     let moderation_pending = params.enable_moderation && media_type == "image";
     let now = iso_now();
@@ -297,8 +304,12 @@ pub async fn create_media_record(
         unmarked_by: None,
     };
 
-    // DB 失败 → 删文件
-    if state.db.insert_media(&media).is_err() {
+    // DB 失败 → 删文件（同事务落库 media 与 media_checksums）
+    if state
+        .db
+        .insert_media_with_checksum(&media, &file_sha256)
+        .is_err()
+    {
         crate::imageproc::delete_media_file(&filename, &uploads_dir, &state.config.cache_dir());
         return Err(ApiError::internal("保存媒体记录失败"));
     }
@@ -528,6 +539,7 @@ pub fn remove_media_version(
         where_clause.push_str(&format!(" AND deletedAt = ?{}", params.len() + 1));
         params.push(Box::new(da.to_string()));
     }
+    let prev_checksum = state.db.get_media_checksum(&item.id);
     let sql = format!("DELETE FROM media WHERE {}", where_clause);
     let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
     let removed = state
@@ -540,6 +552,7 @@ pub fn remove_media_version(
     }
     match std::fs::remove_file(state.config.uploads_dir().join(&item.filename)) {
         Ok(()) => {
+            state.db.delete_media_checksum(&item.id);
             let _ = state.db.execute_tasks(
                 "DELETE FROM moderation_tasks WHERE imageId = ?1",
                 rusqlite::params![item.id],
@@ -553,6 +566,7 @@ pub fn remove_media_version(
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // 文件已不存在：允许清理残余记录与缓存（与 Node existsSync 语义一致）
+            state.db.delete_media_checksum(&item.id);
             let _ = state.db.execute_tasks(
                 "DELETE FROM moderation_tasks WHERE imageId = ?1",
                 rusqlite::params![item.id],
@@ -565,8 +579,13 @@ pub fn remove_media_version(
             Ok(true)
         }
         Err(e) => {
-            // 真实 IO/权限失败：回插记录，保持视图一致
+            // 真实 IO/权限失败：回插记录与摘要，保持视图一致
             state.db.reinsert_media(item);
+            if let Some(sha) = prev_checksum {
+                state
+                    .db
+                    .upsert_media_checksum(&item.id, &sha, item.size, &item.uploaded_at);
+            }
             Err(ApiError::internal(format!("删除文件失败: {}", e)))
         }
     }

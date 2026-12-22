@@ -43,6 +43,9 @@ jobs:
       - name: Run 13-point storage, WAL backup & integrity regression
         run: python3 tests/storage_regression.py --repo . --binary ./target/release/oneimg-rs
 
+      - name: Run EXIF orientation, full-row check-data & atomic snapshot-db regression
+        run: python3 tests/recovery_regression.py --repo . --binary ./target/release/oneimg-rs
+
   frontend:
     name: Frontend lint & static generate (web/)
     runs-on: ubuntu-latest

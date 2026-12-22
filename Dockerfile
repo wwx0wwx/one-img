@@ -1,7 +1,7 @@
 # 阶段 1：从 web/ 纯源码构建静态 SPA（无黑盒产物依赖）
 FROM node:22-bookworm-slim AS frontend-builder
 
-ARG APP_VERSION=0.1.2
+ARG APP_VERSION=0.1.3
 ENV NUXT_TELEMETRY_DISABLED=1
 ENV CI=1
 

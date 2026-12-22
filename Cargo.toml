@@ -1,6 +1,6 @@
 [package]
 name = "oneimg-rs"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "OneImg — 面向个人自托管的轻量级 Rust 统一媒体床"
 license = "Apache-2.0"

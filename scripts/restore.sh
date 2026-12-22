@@ -4,7 +4,9 @@
 set -euo pipefail
 umask 077
 self_dir=$(cd "$(dirname "$0")" && pwd)
-bin=${ONEIMG_BIN:-$self_dir/../target/release/oneimg-rs}
+bin=${ONEIMG_BIN:-}
+[[ -n "$bin" && -x "$bin" ]] || bin="$self_dir/../oneimg-rs"
+[[ -x "$bin" ]] || bin="$self_dir/../target/release/oneimg-rs"
 [[ -x "$bin" ]] || bin=$(command -v oneimg-rs || true)
 [[ -x "$bin" ]] || { echo "找不到 oneimg-rs 可执行文件（可用 ONEIMG_BIN 指定）" >&2; exit 1; }
 

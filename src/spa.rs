@@ -11,13 +11,35 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::Response;
 use std::path::PathBuf;
 
-/// 前端目录解析：ONEIMG_FRONTEND_DIR → 编译期 frontend/。
+fn looks_like_frontend_dir(dir: &std::path::Path) -> bool {
+    dir.join("200.html").is_file() || dir.join("index.html").is_file()
+}
+
+/// 前端目录解析：
+/// 1. `ONEIMG_FRONTEND_DIR` 环境变量
+/// 2. 可执行文件同级 `frontend/`（适配官方 Linux 发布压缩包解压后开箱即用）
+/// 3. 当前工作目录 `./frontend`
+/// 4. 编译期源码目录 `CARGO_MANIFEST_DIR/frontend`
 pub fn frontend_dir() -> PathBuf {
     if let Some(dir) = std::env::var("ONEIMG_FRONTEND_DIR")
         .ok()
         .filter(|s| !s.is_empty())
     {
         return PathBuf::from(dir);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let sibling = parent.join("frontend");
+            if looks_like_frontend_dir(&sibling) {
+                return sibling;
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let local = cwd.join("frontend");
+        if looks_like_frontend_dir(&local) {
+            return local;
+        }
     }
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/frontend"))
 }

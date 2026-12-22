@@ -44,6 +44,7 @@ async fn main() {
         }
         Some("check-data") => std::process::exit(commands::check_data(&args[2..])),
         Some("snapshot-db") => std::process::exit(commands::snapshot_db(&args[2..])),
+        Some("backfill-sha256") => std::process::exit(commands::backfill_sha256(&args[2..])),
         Some("--help") | Some("-h") | Some("help") => {
             commands::usage();
             std::process::exit(0);
@@ -69,6 +70,14 @@ async fn main() {
         }
     }
     log_info!("[Database] 数据目录: {}", db_dir.display());
+    // 启动前清理上次异常中断残留的 uploads/.tmp.* 暂存文件（绝不动已发布文件）
+    let cleaned_staging = imageproc::cleanup_upload_staging(&uploads_dir, 0);
+    if cleaned_staging > 0 {
+        log_warn!(
+            "[Startup] 已清理 {} 个上次异常中断残留的上传暂存文件",
+            cleaned_staging
+        );
+    }
 
     let db = db::Db::open(&db_dir);
     let state = Arc::new(state::AppState::new(config, db));

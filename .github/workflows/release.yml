@@ -59,6 +59,44 @@ jobs:
           tar -czf "${stage}.tar.gz" "$stage"
           sha256sum "${stage}.tar.gz" > "${stage}.tar.gz.sha256"
 
+      - name: Verify unpacked tarball runs out-of-the-box without ONEIMG_FRONTEND_DIR / ONEIMG_BIN
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg imagemagick rsync python3-requests
+          tag="${{ inputs.tag || github.ref_name }}"
+          stage="oneimg-rs-${tag}-linux-x86_64"
+          verify_dir=$(mktemp -d)
+          trap 'rm -rf "$verify_dir"' EXIT
+          tar -xzf "${stage}.tar.gz" -C "$verify_dir"
+          pkg_dir="$verify_dir/$stage"
+          data_dir="$verify_dir/data"
+          bak_dir="$verify_dir/backups"
+          res_dir="$verify_dir/restored"
+          (
+            unset ONEIMG_FRONTEND_DIR ONEIMG_BIN
+            cd "$pkg_dir"
+            HOST=127.0.0.1 PORT=19588 ONEIMG_DATA_DIR="$data_dir" \
+              JWT_SECRET="$(openssl rand -hex 32)" ONEIMG_SECRET_KEY="$(openssl rand -hex 32)" \
+              ./oneimg-rs > "$verify_dir/server.log" 2>&1 &
+            pid=$!
+            trap 'kill "$pid" 2>/dev/null || true' EXIT
+            for _ in $(seq 1 100); do
+              if curl -fsS http://127.0.0.1:19588/api/settings/public >/dev/null 2>&1; then break; fi
+              sleep 0.1
+            done
+            for p in / /login /favicon.png /api/settings/public; do
+              code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:19588${p}")
+              echo "TARBALL_CHECK ${p} -> HTTP ${code}"
+              [[ "$code" == "200" ]]
+            done
+            kill "$pid"
+            wait "$pid" || true
+            trap - EXIT
+            ONEIMG_DATA_DIR="$data_dir" BACKUP_ROOT="$bak_dir" bash scripts/backup.sh
+            snap=$(find "$bak_dir" -maxdepth 1 -type d -name '20??????_??????' | head -n 1)
+            bash scripts/restore.sh "$snap" "$res_dir"
+          )
+
       - name: Upload assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:

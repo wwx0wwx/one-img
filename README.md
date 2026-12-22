@@ -73,7 +73,8 @@ cd web && pnpm install --frozen-lockfile && pnpm lint && pnpm generate
 | `JWT_SECRET` | JWT 签名密钥（未设则首次启动自动生成并持久化到 `settings.db`） |
 | `ONEIMG_SECRET_KEY` | 通知密钥静态加密的外置主密钥（未设时从 `jwtSecret` 派生；更换会导致旧密文不可读） |
 | `ONEIMG_DATA_DIR` | 数据根目录（`NODE_ENV=production` 默认 `/app`，否则当前目录），内含 `db/ uploads/ cache/` |
-| `ONEIMG_FRONTEND_DIR` | 前端静态产物目录（默认仓库内 `frontend/`） |
+| `ONEIMG_FRONTEND_DIR` | 前端静态产物目录（未设时自动查找可执行文件同级 `frontend/` → `./frontend`） |
+| `ONEIMG_SQLITE_SYNCHRONOUS` | SQLite 同步级别，默认 `NORMAL`；对单机断电持久性要求极高时可设为 `FULL` |
 | `TRUST_PROXY` | 设为 `1` 时取 `X-Forwarded-For` 首段作为客户端 IP |
 | `NSFWDET_API_KEY` / `NSFW_DETECTOR_API_KEY` | 内容审核检测器密钥 |
 | `TELEGRAM_API_URL` | Telegram Bot API 反代地址（默认 `https://api.telegram.org`） |
@@ -92,11 +93,14 @@ bash scripts/restore.sh /root/oneimg-backups/20260101_000000 /path/to/restored
 # 3. 重置管理员密码（停机后运行；密码从 stdin 读取，8-128 位单行）
 echo 'new-password-123' | ./target/release/oneimg-rs reset-password oneimg-admin
 
-# 4. 离线一致性数据库导出（SQLite Online Backup API + PRAGMA quick_check）
+# 4. 离线一致性数据库导出（SQLite Online Backup API 原子暂存替换 + PRAGMA quick_check）
 ./target/release/oneimg-rs snapshot-db /path/to/src/db /path/to/dst/db
 
-# 5. 数据一致性检查
+# 5. 数据一致性检查（6 库 quick_check + 运行时全字段校验 + 入库 SHA-256 核对）
 ./target/release/oneimg-rs check-data /path/to/data --strict
+
+# 6. 为历史旧库补建入库 SHA-256 基线（仅补齐缺失条目，绝不覆盖已有摘要）
+./target/release/oneimg-rs backfill-sha256 /path/to/data
 ```
 
 ## 项目结构
